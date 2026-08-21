@@ -374,6 +374,7 @@ function getNodePreviewImage(
 ) {
   return lineagePreviewThumbnails.value[node.id]
     || lineagePreviewImages.value[node.id]
+    || chainFallbackThumbs.value[node.id]
     || node.finalResultThumbnailBase64
     || node.finalResultBase64
     || node.blobBase64;
@@ -410,6 +411,59 @@ function getSiblingVariants(nodeId: string): ImageNode[] {
     .filter(candidate => candidate.parentId === node.parentId)
     .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 }
+
+const filmstripRef = ref<HTMLDivElement | null>(null);
+const chainFallbackThumbs = ref<Record<string, string>>({});
+let chainThumbsToken = 0;
+
+// Variant branches are not part of the active branch stack, so their preview
+// composites never get preloaded. Build lightweight thumbs for whatever chain
+// is being previewed so tiles and the overlay always have a real image.
+async function ensureChainFallbackThumbs(nodes: ImageNode[]) {
+  const token = ++chainThumbsToken;
+  const entries = await Promise.all(
+    nodes.map(async node => {
+      if (lineagePreviewThumbnails.value[node.id] || chainFallbackThumbs.value[node.id]) return null;
+      const source = node.finalResultBase64 || node.blobBase64;
+      if (!source) return null;
+      try {
+        return [node.id, await createThumbnailDataUrl(source)] as [string, string];
+      } catch {
+        return null;
+      }
+    }),
+  );
+  if (token !== chainThumbsToken) return;
+
+  const next = { ...chainFallbackThumbs.value };
+  for (const entry of entries) {
+    if (entry) next[entry[0]] = entry[1];
+  }
+  chainFallbackThumbs.value = next;
+}
+
+function centerPreviewedStep(smooth = true) {
+  const container = filmstripRef.value;
+  const node = previewLineageNode.value;
+  if (!container || !node) return;
+  const el = container.querySelector<HTMLElement>(`[data-step-id="${node.id}"]`);
+  if (!el) return;
+  const target = el.offsetLeft - (container.clientWidth - el.offsetWidth) / 2;
+  container.scrollTo({ left: Math.max(0, target), behavior: smooth ? 'smooth' : 'auto' });
+}
+
+watch(
+  () => previewChainNodes.value.map(node => node.id).join(':'),
+  async () => {
+    await ensureChainFallbackThumbs(previewChainNodes.value);
+    void nextTick(() => centerPreviewedStep(false));
+  },
+  { immediate: true },
+);
+
+watch(previewLineageIndex, () => {
+  void nextTick(() => centerPreviewedStep());
+});
 
 function previewSiblingVariant(direction: -1 | 1) {
   const baseNode = previewLineageNode.value ?? activeImageNode.value;
@@ -1086,7 +1140,11 @@ function handleGlobalKeyDown(e: KeyboardEvent) {
     e.preventDefault();
     isHoldingParentPreviewKey.value = true;
     if (!e.repeat && !suppressParentPreviewUntilKeyup.value) {
-      showLineagePreview(activeLineageCurrentIndex.value - 1);
+      // While previewing a variant branch, step within that branch.
+      const baseIndex = previewLineageOverride.value
+        ? previewChainCurrentIndex.value
+        : activeLineageCurrentIndex.value;
+      showLineagePreview(baseIndex - 1);
     }
     return;
   }
@@ -1256,52 +1314,33 @@ watch(() => store.activeNodeId, () => {
           </Transition>
           <div
             v-if="isShowingLineageTimeline"
-            class="absolute left-4 top-1/2 -translate-y-1/2 z-30 w-[132px] max-h-[calc(100%-3rem)] rounded-2xl border border-border bg-surface/88 backdrop-blur-md shadow-xl p-3">
-            <div class="absolute left-[29px] top-10 bottom-5 w-px bg-gradient-to-b from-primary/40 via-border to-primary/20 pointer-events-none"></div>
-            <div class="relative flex flex-col gap-3 max-h-[calc(100vh-14rem)] overflow-y-auto pr-1">
+            class="absolute bottom-6 left-1/2 -translate-x-1/2 z-30 w-[min(880px,calc(100%-5rem))] rounded-2xl border border-border bg-surface/85 backdrop-blur-md shadow-xl p-2.5">
+            <div
+              ref="filmstripRef"
+              class="flex gap-2.5 overflow-x-auto py-1 px-1 gv-filmstrip-scroll">
               <button
                 v-for="(node, index) in previewChainNodes"
                 :key="node.id"
-                class="relative flex items-start gap-3 text-left transition-colors rounded-xl p-1"
+                :data-step-id="node.id"
+                class="shrink-0 w-28 rounded-xl border p-1.5 text-left transition-all duration-150 ease-out"
                 :class="previewLineageNode?.id === node.id
-                  ? 'bg-primary/10'
-                  : node.id === activeImageNode.id
-                    ? 'bg-white/5'
-                    : 'hover:bg-white/5'"
+                  ? 'border-primary bg-primary/10 shadow-[0_0_18px_rgba(250,204,21,0.25)] scale-[1.05]'
+                  : node.id === activeImageNode?.id
+                    ? 'border-green-400/50 bg-white/5'
+                    : 'border-border bg-background/40 hover:border-primary/40 hover:bg-white/5'"
                 @mouseenter="isHoldingParentPreviewKey ? showLineagePreview(index) : null">
-                <div class="relative shrink-0 pt-0.5">
-                  <div
-                    class="w-11 h-11 rounded-xl overflow-hidden border shadow-lg bg-black"
-                    :class="previewLineageNode?.id === node.id
-                      ? 'border-primary shadow-[0_0_18px_rgba(250,204,21,0.26)]'
-                      : node.id === activeImageNode.id
-                        ? 'border-green-400/60'
-                        : 'border-border'">
-                    <img :src="getNodePreviewImage(node)" class="w-full h-full object-cover" draggable="false" />
-                  </div>
-                  <span
-                    class="absolute -right-1 -top-1 w-3 h-3 rounded-full border border-[#111]"
-                    :class="previewLineageNode?.id === node.id
-                      ? 'bg-primary'
-                      : node.id === activeImageNode.id
-                        ? 'bg-green-400'
-                        : 'bg-surfaceHover'">
-                  </span>
+                <div class="h-16 w-full rounded-lg overflow-hidden border border-border/70 bg-black">
+                  <img :src="getNodePreviewImage(node)" class="h-full w-full object-cover" draggable="false" />
                 </div>
-                <div class="min-w-0 flex-1 pt-0.5">
-                  <p
-                    class="text-[10px] uppercase tracking-[0.18em]"
-                    :class="previewLineageNode?.id === node.id
-                      ? 'text-primary'
-                      : node.id === activeImageNode.id
-                        ? 'text-green-300'
-                        : 'text-textMuted'">
-                    {{ getLineageNodeRole(index) }}
-                  </p>
-                  <p class="mt-1 text-[11px] leading-snug text-textMain line-clamp-2">
-                    {{ node.prompt || (index === 0 ? 'Base Image' : 'Untitled node') }}
-                  </p>
-                </div>
+                <p
+                  class="mt-1.5 text-[9px] uppercase tracking-[0.14em]"
+                  :class="previewLineageNode?.id === node.id
+                    ? 'text-primary'
+                    : node.id === activeImageNode?.id
+                      ? 'text-green-300'
+                      : 'text-textMuted'">
+                  {{ getLineageNodeRole(index) }}
+                </p>
               </button>
             </div>
           </div>
@@ -1870,6 +1909,14 @@ watch(() => store.activeNodeId, () => {
 .gv-mask-range:focus-visible {
   outline: 1px solid rgba(250, 204, 21, 0.5);
   outline-offset: 3px;
+}
+
+.gv-filmstrip-scroll {
+  scrollbar-width: none;
+}
+
+.gv-filmstrip-scroll::-webkit-scrollbar {
+  display: none;
 }
 
 .fade-enter-active { transition: opacity 0.15s ease; }
