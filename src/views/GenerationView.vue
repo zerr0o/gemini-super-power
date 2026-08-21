@@ -34,6 +34,8 @@ const resolution = ref<Resolution>('2K');
 const isAutoResolution = ref(true);
 const isGenerating = ref(false);
 const errorMsg = ref('');
+const variationCount = ref(1);
+const generationProgress = ref<{ done: number; total: number } | null>(null);
 const useSearchGrounding = ref(false);
 const thinkingLevel = ref<ThinkingLevel>('Minimal');
 
@@ -701,6 +703,19 @@ async function compositeImage(baseImg64: string, overlayImg64: string, crop: Cro
   return canvasToDataUrl(canvas);
 }
 
+function sleep(ms: number) {
+  return new Promise<void>(resolve => setTimeout(resolve, ms));
+}
+
+const generateButtonLabel = computed(() => {
+  if (!isGenerating.value) return 'Generate Art';
+  const progress = generationProgress.value;
+  if (progress && progress.total > 1) {
+    return `Generating\u2026 ${progress.done}/${progress.total}`;
+  }
+  return 'Generating...';
+});
+
 async function onGenerate() {
   if (!prompt.value) return;
 
@@ -709,60 +724,69 @@ async function onGenerate() {
     await nextTick();
   }
 
-  isGenerating.value = true;
-  errorMsg.value = '';
+  const activeNode = activeImageNode.value;
+  const generationBaseImage = displayedCanvasImageSrc.value || activeNode?.blobBase64 || null;
+  const generationReferences: ReferenceImageAsset[] = store.referenceImages.length === 0 && activeNode && generationBaseImage
+    ? [createReferenceAsset(generationBaseImage, 'implicit-node', {
+        sourceUri: activeNode.sourceUri ?? null,
+        sourceNodeId: activeNode.id,
+      })]
+    : store.referenceImages.map(reference => cloneReferenceAsset(reference));
 
-  try {
-    const activeNode = activeImageNode.value;
-    const generationBaseImage = displayedCanvasImageSrc.value || activeNode?.blobBase64 || null;
-    const generationReferences: ReferenceImageAsset[] = store.referenceImages.length === 0 && activeNode && generationBaseImage
-      ? [createReferenceAsset(generationBaseImage, 'implicit-node', {
-          sourceUri: activeNode.sourceUri ?? null,
-          sourceNodeId: activeNode.id,
-        })]
-      : store.referenceImages.map(reference => cloneReferenceAsset(reference));
+  const safeAspectRatio = normalizeAspectRatioForModel(aspectRatio.value, model.value);
+  let effectiveResolution = normalizeResolutionForModel(resolution.value, model.value);
 
-    const safeAspectRatio = normalizeAspectRatioForModel(aspectRatio.value, model.value);
-    let effectiveResolution = normalizeResolutionForModel(resolution.value, model.value);
+  if (safeAspectRatio !== aspectRatio.value) {
+    aspectRatio.value = safeAspectRatio;
+  }
 
-    if (safeAspectRatio !== aspectRatio.value) {
-      aspectRatio.value = safeAspectRatio;
-    }
+  if (effectiveResolution !== resolution.value) {
+    resolution.value = effectiveResolution;
+  }
 
-    if (effectiveResolution !== resolution.value) {
-      resolution.value = effectiveResolution;
-    }
-
-    if (isAutoResolution.value && activeNode?.blobBase64) {
-      if (activeCropData.value) {
-        const longestSide = Math.max(activeCropData.value.w, activeCropData.value.h);
+  if (isAutoResolution.value && activeNode?.blobBase64) {
+    if (activeCropData.value) {
+      const longestSide = Math.max(activeCropData.value.w, activeCropData.value.h);
+      effectiveResolution = autoResolutionFromPx(longestSide, model.value);
+    } else {
+      const img = canvasRef.value?.imageRef ?? null;
+      if (img) {
+        const longestSide = Math.max((img as HTMLImageElement).naturalWidth, (img as HTMLImageElement).naturalHeight);
         effectiveResolution = autoResolutionFromPx(longestSide, model.value);
-      } else {
-        const img = canvasRef.value?.imageRef ?? null;
-        if (img) {
-          const longestSide = Math.max((img as HTMLImageElement).naturalWidth, (img as HTMLImageElement).naturalHeight);
-          effectiveResolution = autoResolutionFromPx(longestSide, model.value);
-        }
       }
     }
+  }
 
-    const params: GenerationParams = {
-      apiKey: store.apiKey,
-      prompt: prompt.value,
-      model: model.value,
-      aspectRatio: safeAspectRatio,
-      resolution: effectiveResolution,
-      referenceImages: generationReferences.map(reference => reference.dataUrl),
-      useSearchGrounding: useSearchGrounding.value,
-      thinkingLevel: model.value === 'gemini-3.1-flash-image-preview' ? thinkingLevel.value : undefined,
-    };
+  const generationParams: GenerationParams = {
+    apiKey: store.apiKey,
+    prompt: prompt.value,
+    model: model.value,
+    aspectRatio: safeAspectRatio,
+    resolution: effectiveResolution,
+    referenceImages: generationReferences.map(reference => reference.dataUrl),
+    useSearchGrounding: useSearchGrounding.value,
+    thinkingLevel: model.value === 'gemini-3.1-flash-image-preview' ? thinkingLevel.value : undefined,
+  };
 
-    const generationWorkspaceId = store.activeWorkspaceId;
-    const generationParentId = store.activeNodeId;
-    const generationCropData = activeCropData.value;
-    const generationBaseNodeBlob = generationBaseImage;
+  const generationWorkspaceId = store.activeWorkspaceId;
+  const generationParentId = store.activeNodeId;
+  const generationCropData = activeCropData.value;
+  const generationBaseNodeBlob = generationBaseImage;
+  const generationPrompt = prompt.value;
 
-    const resultBase64 = await generateImage(params);
+  const total = Math.max(1, variationCount.value);
+  isGenerating.value = true;
+  errorMsg.value = '';
+  generationProgress.value = { done: 0, total };
+
+  // Runs one variation end-to-end and returns the created node id.
+  const runOneVariation = async (index: number): Promise<string | null> => {
+    // Stagger launches to stay friendly with API rate limits.
+    if (index > 0) {
+      await sleep(500 * index);
+    }
+
+    const resultBase64 = await generateImage(generationParams);
     const generatedImageSize = await getImageDimensionsFromDataUrl(resultBase64);
 
     let finalBase64 = resultBase64;
@@ -774,18 +798,14 @@ async function onGenerate() {
         width: generationCropData.originalWidth,
         height: generationCropData.originalHeight,
       };
-      if (store.activeWorkspaceId === generationWorkspaceId) {
-        activeCropData.value = null;
-      }
     }
 
     const finalResultThumbnailBase64 = await createThumbnailDataUrl(finalBase64);
 
-    store.addNode({
-      id: Date.now().toString(),
+    return store.addNode({
       parentId: generationParentId,
       blobBase64: finalBase64,
-      prompt: prompt.value,
+      prompt: generationPrompt,
       model: model.value,
       createdAt: Date.now(),
       sourceUri: null,
@@ -796,14 +816,50 @@ async function onGenerate() {
       finalImageSize,
       finalResultThumbnailBase64,
     }, generationWorkspaceId || undefined);
+  };
 
-    prompt.value = '';
-    store.clearReferenceImages();
+  try {
+    const settled = await Promise.allSettled(
+      Array.from({ length: total }, (_, index) => runOneVariation(index))
+    );
+
+    const successNodeIds = settled
+      .filter((outcome): outcome is PromiseFulfilledResult<string | null> => outcome.status === 'fulfilled')
+      .map(outcome => outcome.value)
+      .filter((id): id is string => Boolean(id));
+
+    const failures = settled.filter(
+      (outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected'
+    );
+
+    // Jump to the first variation so the sibling fan-out is visible in history.
+    if (successNodeIds.length > 0) {
+      store.setActiveNode(successNodeIds[0]);
+    }
+
+    // Only consume prompt/references/crop when every variation landed.
+    if (successNodeIds.length === total) {
+      prompt.value = '';
+      store.clearReferenceImages();
+      if (store.activeWorkspaceId === generationWorkspaceId) {
+        activeCropData.value = null;
+      }
+    }
+
+    if (failures.length > 0) {
+      console.error(failures.map(failure => failure.reason));
+      const lastReason = failures[failures.length - 1].reason;
+      const reasonMessage = lastReason instanceof Error ? lastReason.message : String(lastReason ?? 'Unknown error');
+      errorMsg.value = failures.length === total
+        ? (reasonMessage || 'Generation failed')
+        : `${successNodeIds.length}/${total} variations generated. Last error: ${reasonMessage}`;
+    }
   } catch (e: any) {
     console.error(e);
     errorMsg.value = e.message || 'Generation failed';
   } finally {
     isGenerating.value = false;
+    generationProgress.value = null;
   }
 }
 
@@ -823,7 +879,6 @@ function onFileSelected(e: Event) {
     const thumbnail = await createThumbnailDataUrl(base64);
 
     store.addNode({
-      id: Date.now().toString(),
       parentId: store.activeNodeId,
       blobBase64: base64,
       prompt: 'Media Upload',
@@ -1663,13 +1718,27 @@ watch(() => store.activeNodeId, () => {
     </div>
 
     <div class="p-4 border-t border-border bg-background/50">
+      <div class="flex items-center gap-2 mb-3">
+        <span class="text-[11px] text-textMuted font-medium uppercase tracking-wider">Variations</span>
+        <div class="flex gap-1 ml-auto">
+          <button
+            v-for="n in 4"
+            :key="n"
+            @click="variationCount = n"
+            :disabled="isGenerating"
+            class="px-2 py-1 rounded-lg border text-[11px] font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            :class="variationCount === n
+              ? 'border-primary text-primary bg-primary/10'
+              : 'border-border text-textMuted hover:border-primary/50'">×{{ n }}</button>
+        </div>
+      </div>
       <button
         data-tour="generate"
         @click="onGenerate"
         :disabled="isGenerating"
         class="w-full bg-primary hover:bg-primaryHover text-[#000] font-semibold py-3 flex justify-center items-center gap-2 rounded shadow-[0_0_15px_rgba(250,204,21,0.2)] transition-all disabled:opacity-50 disabled:cursor-not-allowed">
         <Loader2 v-if="isGenerating" :size="20" class="animate-spin" />
-        {{ isGenerating ? 'Generating...' : 'Generate Art' }}
+        {{ generateButtonLabel }}
       </button>
     </div>
   </aside>

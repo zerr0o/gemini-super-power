@@ -3,6 +3,13 @@ import { ref, computed } from 'vue';
 import { get, set } from 'idb-keyval';
 import { isBlobRef, storeBlob, resolveBlob, trackExistingRef } from '../services/blobStore';
 
+function createNodeId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `node-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export type ReferenceImageKind = 'upload' | 'crop' | 'implicit-node';
 
 export interface ReferenceImageAsset {
@@ -51,6 +58,8 @@ export interface ImageNode {
   finalResultBase64?: string;
   finalResultThumbnailBase64?: string | null;
 }
+
+export type ImageNodeInput = Omit<ImageNode, 'id'> & { id?: string };
 
 export interface Workspace {
   id: string;
@@ -446,16 +455,19 @@ export const useAppStore = defineStore('app', () => {
   }
 
   // Node Actions
-  function addNode(node: ImageNode, targetWorkspaceId?: string) {
+  function addNode(node: ImageNodeInput, targetWorkspaceId?: string): string | null {
     let ws = activeWorkspace.value;
     if (targetWorkspaceId) {
        ws = workspaces.value.find(w => w.id === targetWorkspaceId) || null;
     }
-    if (!ws) return;
-    
-    ws.nodes.push(normalizeImageNode(node));
-    ws.activeNodeId = node.id;
+    if (!ws) return null;
+
+    // Assign a collision-safe id unless the caller supplied one (batch-safe).
+    const stored = normalizeImageNode({ ...node, id: node.id || createNodeId() });
+    ws.nodes.push(stored);
+    ws.activeNodeId = stored.id;
     saveToIdb();
+    return stored.id;
   }
 
   function setActiveNode(id: string) {
