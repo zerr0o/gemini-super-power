@@ -964,6 +964,11 @@ function onRefFileSelected(e: Event) {
   reader.readAsDataURL(file);
 }
 
+function rangeFillStyle(value: number, min: number, max: number): Record<string, string> {
+  const ratio = (value - min) / Math.max(1e-6, max - min);
+  return { '--range-fill': `${Math.round(Math.min(1, Math.max(0, ratio)) * 100)}%` };
+}
+
 function isTypingTarget(target: EventTarget | null) {
   const el = target instanceof HTMLElement ? target : null;
   if (!el) return false;
@@ -1601,39 +1606,50 @@ watch(() => store.activeNodeId, () => {
         </div>
       </div>
 
-      <div data-tour="mask-brush" v-show="activeSidebarTab === 'mask'" class="flex flex-col gap-2">
+      <div data-tour="mask-brush" v-show="activeSidebarTab === 'mask'" class="mt-4 flex-1 min-h-0 overflow-y-auto pr-1 flex flex-col gap-4">
+
         <div class="flex items-center justify-between gap-2">
           <label class="text-xs text-textMuted font-medium uppercase tracking-wider">Layer Mask</label>
           <span
-            class="px-2.5 py-1 rounded-full border text-[11px]"
-            :class="isMaskEditorEnabled
-              ? 'border-primary bg-primary/15 text-primary font-semibold'
-              : 'border-border text-textMuted/60'">
-            {{ isMaskEditorEnabled ? 'Editing' : 'Idle' }}
+            class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[10px]"
+            :class="maskEditorState.isDirty
+              ? 'border-primary/40 bg-primary/10 text-primary'
+              : maskEditorState.hasMask && isMaskEditorEnabled
+                ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-300'
+                : isMaskEditorEnabled
+                  ? 'border-primary/40 bg-primary/10 text-primary'
+                  : 'border-border text-textMuted/60'">
+            <span
+              v-if="maskEditorState.isDirty"
+              class="w-1.5 h-1.5 rounded-full bg-primary animate-pulse"></span>
+            <span
+              v-else-if="maskEditorState.hasMask && isMaskEditorEnabled"
+              class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+            <span
+              v-else-if="isMaskEditorEnabled"
+              class="w-1.5 h-1.5 rounded-full bg-primary"></span>
+            {{ maskEditorState.isDirty
+              ? 'Unsaved'
+              : maskEditorState.hasMask && isMaskEditorEnabled
+                ? 'Saved'
+                : isMaskEditorEnabled
+                  ? 'Ready'
+                  : 'Idle' }}
           </span>
         </div>
 
-        <div class="rounded-xl border border-border bg-background/50 p-3 flex flex-col gap-3">
-          <div class="flex items-start justify-between gap-3">
-            <div class="min-w-0">
-              <p class="text-[11px] uppercase tracking-[0.2em] text-textMuted">Live Brush</p>
-              <p class="mt-1 text-xs text-textMuted/80">
-                Paint directly on the generation canvas. <span class="text-textMain">X</span> switches Hide/Reveal, <span class="text-textMain">Z</span> toggles Mask/Live View, <span class="text-textMain">Ctrl+drag</span> pans, and <span class="text-textMain">Ctrl+Z</span> undoes the last stroke.
-              </p>
-            </div>
-            <Brush :size="16" :class="isMaskEditorEnabled ? 'text-primary' : 'text-textMuted/50'" />
+        <div class="flex flex-col gap-2">
+          <div class="flex items-center justify-between">
+            <span class="text-[10px] uppercase tracking-[0.16em] text-textMuted">Layer</span>
+            <span class="text-[10px] text-textMuted/70 tabular-nums">
+              {{ branchLayerStack ? `${branchLayerStack.layers.length} in branch` : '0 in branch' }}
+            </span>
           </div>
-
-          <div class="rounded-xl border border-white/8 bg-surface/40 p-3 flex flex-col gap-3">
-            <div class="flex items-center justify-between text-[11px] text-textMuted">
-              <span>Branch Layers</span>
-              <span>{{ branchLayerStack ? `${branchLayerStack.layers.length} total` : '0 total' }}</span>
-            </div>
-
+          <div class="relative">
             <select
               v-model="selectedMaskLayerNodeId"
               :disabled="!canEditMasks"
-              class="bg-background border border-border rounded p-2 text-sm focus:outline-none focus:border-primary disabled:opacity-40 disabled:cursor-not-allowed">
+              class="w-full appearance-none bg-background border border-border rounded-lg pl-3 pr-8 py-2 text-sm text-textMain focus:outline-none focus:border-primary transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
               <option v-if="!availableMaskLayers.length" :value="null">No layer available</option>
               <option
                 v-for="layer in availableMaskLayers"
@@ -1642,128 +1658,129 @@ watch(() => store.activeNodeId, () => {
                 {{ formatMaskLayerOption(layer) }}
               </option>
             </select>
+            <ChevronDown :size="14" class="absolute right-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
+          </div>
+          <p class="text-[11px] leading-snug text-textMuted/80">{{ selectedMaskLayerLabel }}</p>
+        </div>
 
-            <div class="text-[11px] text-textMuted/80 rounded-lg border border-white/8 bg-background/60 px-3 py-2">
-              {{ selectedMaskLayerLabel }}
-            </div>
+        <div class="flex flex-col gap-3">
+          <div class="flex items-center justify-between">
+            <span class="text-[10px] uppercase tracking-[0.16em] text-textMuted">Brush</span>
+            <kbd class="px-1 py-0.5 rounded bg-background/60 border border-border/50 text-[9px] text-textMuted">X</kbd>
+          </div>
 
-            <div class="flex items-center justify-between gap-3">
-              <span class="text-[11px] uppercase tracking-[0.2em] text-textMuted">Brush Mode</span>
-              <span class="inline-flex items-center rounded-full border border-border bg-background/60 px-2 py-1 text-[10px] font-medium text-textMuted">
-                Shortcut
-                <span class="ml-1.5 rounded border border-primary/40 bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary">X</span>
-              </span>
-            </div>
+          <div class="inline-flex rounded-xl border border-border p-1">
+            <button
+              class="flex-1 px-3 py-1.5 rounded-lg text-xs transition-colors flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
+              :class="maskBrushMode === 'hide'
+                ? 'bg-primary/10 text-primary'
+                : 'text-textMuted hover:text-textMain'"
+              :style="maskBrushMode === 'hide' ? 'box-shadow: inset 0 0 0 1px rgba(250,204,21,0.55);' : ''"
+              title="Paint hides this layer (black mask)"
+              :disabled="!isMaskEditorEnabled"
+              @click="maskBrushMode = 'hide'">
+              <span class="w-2.5 h-2.5 rounded-[4px] bg-black border border-white/30"></span>
+              Hide
+            </button>
+            <button
+              class="flex-1 px-3 py-1.5 rounded-lg text-xs transition-colors flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
+              :class="maskBrushMode === 'reveal'
+                ? 'bg-primary/10 text-primary'
+                : 'text-textMuted hover:text-textMain'"
+              :style="maskBrushMode === 'reveal' ? 'box-shadow: inset 0 0 0 1px rgba(250,204,21,0.55);' : ''"
+              title="Paint reveals this layer (white mask)"
+              :disabled="!isMaskEditorEnabled"
+              @click="maskBrushMode = 'reveal'">
+              <span class="w-2.5 h-2.5 rounded-[4px] bg-white"></span>
+              Reveal
+            </button>
+          </div>
 
-            <div class="inline-flex rounded-xl border border-border overflow-hidden">
-              <button
-                class="px-3 py-1.5 text-xs transition-colors min-w-[92px]"
-                :class="maskBrushMode === 'hide' ? 'bg-primary text-[#000] font-semibold' : 'bg-background text-textMuted hover:text-primary'"
-                :disabled="!isMaskEditorEnabled"
-                @click="maskBrushMode = 'hide'">
-                Hide
-              </button>
-              <button
-                class="px-3 py-1.5 text-xs transition-colors min-w-[92px]"
-                :class="maskBrushMode === 'reveal' ? 'bg-primary text-[#000] font-semibold' : 'bg-background text-textMuted hover:text-primary'"
-                :disabled="!isMaskEditorEnabled"
-                @click="maskBrushMode = 'reveal'">
-                Reveal
-              </button>
-            </div>
+          <div class="flex items-center gap-2.5">
+            <span class="w-14 shrink-0 text-[10px] uppercase tracking-[0.14em] text-textMuted">Radius</span>
+            <input
+              v-model.number="maskBrushRadius"
+              type="range"
+              min="4"
+              max="256"
+              step="1"
+              class="gv-mask-range flex-1"
+              :style="rangeFillStyle(maskBrushRadius, 4, 256)"
+              :disabled="!isMaskEditorEnabled" />
+            <span class="w-11 text-right text-[11px] text-primary tabular-nums">{{ maskBrushRadius }} px</span>
+          </div>
 
-            <div class="grid grid-cols-1 gap-3">
-              <div class="rounded-xl border border-white/8 bg-background/60 p-3">
-                <div class="flex items-center justify-between text-[11px] text-textMuted">
-                  <span>Brush Radius</span>
-                  <span>{{ maskBrushRadius }} px</span>
-                </div>
-                <input
-                  v-model.number="maskBrushRadius"
-                  type="range"
-                  min="4"
-                  max="256"
-                  step="1"
-                  class="w-full mt-2 accent-yellow-400 disabled:opacity-40"
-                  :disabled="!isMaskEditorEnabled" />
-              </div>
-
-              <div class="rounded-xl border border-white/8 bg-background/60 p-3">
-                <div class="flex items-center justify-between text-[11px] text-textMuted">
-                  <span>Brush Hardness</span>
-                  <span>{{ Math.round(maskBrushHardness * 100) }}%</span>
-                </div>
-                <input
-                  v-model.number="maskBrushHardness"
-                  type="range"
-                  min="0"
-                  max="1"
-                  step="0.01"
-                  class="w-full mt-2 accent-yellow-400 disabled:opacity-40"
-                  :disabled="!isMaskEditorEnabled" />
-              </div>
-            </div>
-
-            <div class="grid grid-cols-3 gap-2">
-              <button
-                class="px-2.5 py-2 rounded-xl border text-xs transition-colors flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
-                :class="isMaskViewEnabled
-                  ? 'border-primary bg-primary/10 text-primary'
-                  : 'border-border text-textMuted hover:border-primary hover:text-primary'"
-                :disabled="!isMaskEditorEnabled"
-                @click="isMaskViewEnabled = !isMaskViewEnabled">
-                <Eye v-if="isMaskViewEnabled" :size="13" />
-                <EyeOff v-else :size="13" />
-                {{ isMaskViewEnabled ? 'Mask View' : 'Live View' }}
-                <span class="rounded border border-current/30 px-1.5 py-0.5 text-[10px] leading-none">Z</span>
-              </button>
-
-              <button
-                class="px-2.5 py-2 rounded-xl border text-xs transition-colors flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
-                :class="maskEditorState.canUndo
-                  ? 'border-border text-textMuted hover:border-primary hover:text-primary'
-                  : 'border-border text-textMuted/60'"
-                :disabled="!isMaskEditorEnabled || !maskEditorState.canUndo"
-                @click="undoMaskStroke">
-                <Undo2 :size="13" />
-                Undo
-              </button>
-
-              <button
-                class="px-2.5 py-2 rounded-xl border text-xs transition-colors flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
-                :class="isMaskEditorEnabled
-                  ? 'border-border text-textMuted hover:border-primary hover:text-primary'
-                  : 'border-border text-textMuted/60'"
-                :disabled="!isMaskEditorEnabled || !selectedMaskLayer"
-                @click="resetSelectedMask">
-                <RotateCcw :size="13" />
-                Reset
-              </button>
-            </div>
-
-            <label
-              class="flex items-center gap-2 cursor-pointer select-none"
-              :class="isMaskEditorEnabled ? 'opacity-100' : 'opacity-40 pointer-events-none'">
-              <input
-                type="checkbox"
-                :checked="isMaskBorderVisible"
-                @change="isMaskBorderVisible = !isMaskBorderVisible"
-                :disabled="!isMaskEditorEnabled"
-                class="accent-yellow-400 w-3.5 h-3.5 rounded" />
-              <span class="text-[11px] text-textMuted">Show layer border in live view</span>
-              <kbd class="px-1 py-0.5 rounded bg-background/60 border border-border/50 text-[9px] text-textMuted">B</kbd>
-            </label>
-
-            <div class="flex items-center justify-between text-[11px]">
-              <span :class="maskEditorState.hasMask ? 'text-primary' : 'text-textMuted/70'">
-                {{ maskEditorState.hasMask ? 'Mask active on this layer' : 'No saved mask on this layer' }}
-              </span>
-              <span :class="isMaskEditorEnabled ? 'text-textMuted' : 'text-textMuted/60'">
-                {{ isMaskEditorEnabled ? 'Canvas brush armed' : 'Canvas brush idle' }}
-              </span>
-            </div>
+          <div class="flex items-center gap-2.5">
+            <span class="w-14 shrink-0 text-[10px] uppercase tracking-[0.14em] text-textMuted">Hardness</span>
+            <input
+              v-model.number="maskBrushHardness"
+              type="range"
+              min="0"
+              max="1"
+              step="0.01"
+              class="gv-mask-range flex-1"
+              :style="rangeFillStyle(maskBrushHardness, 0, 1)"
+              :disabled="!isMaskEditorEnabled" />
+            <span class="w-11 text-right text-[11px] text-primary tabular-nums">{{ Math.round(maskBrushHardness * 100) }}%</span>
           </div>
         </div>
+
+        <div class="h-px bg-border/60"></div>
+
+        <div class="grid grid-cols-3 gap-2">
+          <button
+            class="px-2 py-2 rounded-xl border text-xs transition-colors flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
+            :class="isMaskViewEnabled
+              ? 'border-primary bg-primary/10 text-primary'
+              : 'border-border text-textMuted hover:border-primary hover:text-primary'"
+            :disabled="!isMaskEditorEnabled"
+            @click="isMaskViewEnabled = !isMaskViewEnabled">
+            <Eye v-if="isMaskViewEnabled" :size="13" />
+            <EyeOff v-else :size="13" />
+            {{ isMaskViewEnabled ? 'Mask' : 'Live' }}
+            <span class="rounded border border-current/30 px-1 py-0.5 text-[9px] leading-none">Z</span>
+          </button>
+
+          <button
+            class="px-2 py-2 rounded-xl border text-xs transition-colors flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
+            :class="maskEditorState.canUndo
+              ? 'border-border text-textMuted hover:border-primary hover:text-primary'
+              : 'border-border text-textMuted/60'"
+            :disabled="!isMaskEditorEnabled || !maskEditorState.canUndo"
+            title="Undo the last stroke (Ctrl+Z)"
+            @click="undoMaskStroke">
+            <Undo2 :size="13" />
+            Undo
+          </button>
+
+          <button
+            class="px-2 py-2 rounded-xl border text-xs transition-colors flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
+            :class="isMaskEditorEnabled
+              ? 'border-border text-textMuted hover:border-red-400/60 hover:text-red-300'
+              : 'border-border text-textMuted/60'"
+            :disabled="!isMaskEditorEnabled || !selectedMaskLayer"
+            @click="resetSelectedMask">
+            <RotateCcw :size="13" />
+            Reset
+          </button>
+        </div>
+
+        <label
+          class="flex items-center gap-2 cursor-pointer select-none"
+          :class="isMaskEditorEnabled ? 'opacity-100' : 'opacity-40 pointer-events-none'">
+          <input
+            type="checkbox"
+            :checked="isMaskBorderVisible"
+            @change="isMaskBorderVisible = !isMaskBorderVisible"
+            :disabled="!isMaskEditorEnabled"
+            class="accent-yellow-400 w-3.5 h-3.5 rounded" />
+          <span class="text-[11px] text-textMuted">Show layer border in live view</span>
+          <kbd class="ml-auto px-1 py-0.5 rounded bg-background/60 border border-border/50 text-[9px] text-textMuted">B</kbd>
+        </label>
+
+        <p class="text-[11px] text-textMuted/70 leading-snug -mt-1">
+          Brush directly on the generation canvas. Ctrl+Z undoes a stroke, Ctrl+drag pans when zoomed.
+        </p>
       </div>
 
       <div v-show="activeSidebarTab === 'prompt'" class="flex flex-col gap-2 mt-4 flex-1">
@@ -1805,6 +1822,56 @@ watch(() => store.activeNodeId, () => {
 </template>
 
 <style>
+.gv-mask-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--color-primary) var(--range-fill, 50%),
+    rgba(255, 255, 255, 0.09) var(--range-fill, 50%)
+  );
+  outline: none;
+  cursor: pointer;
+}
+
+.gv-mask-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: var(--color-primary);
+  border: 2px solid var(--color-background);
+  box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.35), 0 2px 6px rgba(0, 0, 0, 0.5);
+  transition: box-shadow 120ms ease-out;
+}
+
+.gv-mask-range:hover::-webkit-slider-thumb,
+.gv-mask-range:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.6), 0 0 12px rgba(250, 204, 21, 0.35);
+}
+
+.gv-mask-range::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: var(--color-primary);
+  border: 2px solid var(--color-background);
+  box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.35), 0 2px 6px rgba(0, 0, 0, 0.5);
+}
+
+.gv-mask-range:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.gv-mask-range:focus-visible {
+  outline: 1px solid rgba(250, 204, 21, 0.5);
+  outline-offset: 3px;
+}
+
 .fade-enter-active { transition: opacity 0.15s ease; }
 .fade-leave-active { transition: opacity 0.25s ease; }
 .fade-enter-from, .fade-leave-to { opacity: 0; }
