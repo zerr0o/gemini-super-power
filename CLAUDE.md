@@ -113,6 +113,7 @@ Strict mode enabled with `noUnusedLocals` and `noUnusedParameters`. Target ES202
 **History navigation** (Generation view):
 - `A` (hold): Preview lineage
 - `Up`/`Down` (while holding `A`): Move through active branch
+- `Left`/`Right` (while holding `A`): Switch between sibling variations at the same level
 - `Space` (while holding `A`): Jump to previewed node
 
 **Mask editing**:

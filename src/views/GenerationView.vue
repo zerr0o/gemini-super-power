@@ -8,7 +8,7 @@ import CanvasSelection, {
   type MaskEditorState,
 } from '../components/CanvasSelection.vue';
 import { useAppStore } from '../stores/appStore';
-import type { ImageDimensions, LayerMaskPayload, ReferenceImageAsset } from '../stores/appStore';
+import type { ImageDimensions, ImageNode, LayerMaskPayload, ReferenceImageAsset } from '../stores/appStore';
 import { generateImage, ASPECT_RATIO_VALUES, getSupportedAspectRatios, getSupportedResolutions } from '../services/geminiService';
 import type { GenerationParams, AspectRatio, Resolution, GenerationModel, ThinkingLevel } from '../services/geminiService';
 import { getImageDimensionsFromDataUrl, resolveNodeFinalImageSize } from '../services/imageDimensions';
@@ -101,9 +101,26 @@ const isPrimaryReferenceFullImageFallback = computed(() =>
   isPrimaryReferenceImplicit.value && !hasSelectionZone.value
 );
 const previewLineageIndex = ref<number | null>(null);
+// When hopping between sibling branches (Left/Right while holding A) the preview
+// leaves the active lineage and follows the selected variant's own chain.
+const previewLineageOverride = ref<ImageNode[] | null>(null);
+const previewChainNodes = computed(() => previewLineageOverride.value ?? activeLineageNodes.value);
+const previewChainCurrentIndex = computed(() =>
+  previewLineageOverride.value
+    ? previewChainNodes.value.length - 1
+    : activeLineageCurrentIndex.value
+);
 const previewLineageNode = computed(() => {
   if (previewLineageIndex.value === null) return null;
-  return activeLineageNodes.value[previewLineageIndex.value] || null;
+  return previewChainNodes.value[previewLineageIndex.value] || null;
+});
+const previewSiblingInfo = computed(() => {
+  const node = previewLineageNode.value;
+  if (!node) return null;
+  const siblings = getSiblingVariants(node.id);
+  if (siblings.length < 2) return null;
+  const position = siblings.findIndex(sibling => sibling.id === node.id);
+  return { index: position + 1, total: siblings.length };
 });
 const previewLineageImageSrc = computed(() => {
   const previewNode = previewLineageNode.value;
@@ -118,12 +135,21 @@ const previewLineageLabel = computed(() => {
   const previewIndex = previewLineageIndex.value;
   if (!previewNode || previewIndex === null) return '';
 
-  if (previewIndex === 0) return `Root ${previewIndex + 1}/${activeLineageNodes.value.length}`;
-  if (previewIndex === activeLineageCurrentIndex.value) return `Current ${previewIndex + 1}/${activeLineageNodes.value.length}`;
-  return `Node ${previewIndex + 1}/${activeLineageNodes.value.length}`;
+  const chainLength = previewChainNodes.value.length;
+  let label: string;
+  if (previewIndex === 0) {
+    label = `Root ${previewIndex + 1}/${chainLength}`;
+  } else if (!previewLineageOverride.value && previewIndex === activeLineageCurrentIndex.value) {
+    label = `Current ${previewIndex + 1}/${chainLength}`;
+  } else {
+    label = `Node ${previewIndex + 1}/${chainLength}`;
+  }
+
+  const siblings = previewSiblingInfo.value;
+  return siblings ? `Var ${siblings.index}/${siblings.total} · ${label}` : label;
 });
 const isShowingLineageTimeline = computed(() =>
-  isShowingParentPreview.value && activeLineageNodes.value.length > 1
+  isShowingParentPreview.value && previewChainNodes.value.length > 1
 );
 const workspaceName = computed(() => store.activeWorkspace?.name || 'workspace');
 const editableMaskLayers = computed<MaskEditableLayer[]>(() =>
@@ -355,7 +381,7 @@ function getNodePreviewImage(
 
 function getLineageNodeRole(index: number) {
   if (index === 0) return 'Root';
-  if (index === activeLineageCurrentIndex.value) return 'Current';
+  if (!previewLineageOverride.value && index === activeLineageCurrentIndex.value) return 'Current';
   return `Step ${index + 1}`;
 }
 
@@ -372,9 +398,32 @@ function removePrimaryReference() {
 }
 
 function showLineagePreview(index: number) {
-  const maxIndex = activeLineageCurrentIndex.value;
+  const maxIndex = previewChainCurrentIndex.value;
   previewLineageIndex.value = clampIndex(index, 0, maxIndex);
   isShowingParentPreview.value = true;
+}
+
+function getSiblingVariants(nodeId: string): ImageNode[] {
+  const node = store.nodes.find(candidate => candidate.id === nodeId);
+  if (!node) return [];
+  return store.nodes
+    .filter(candidate => candidate.parentId === node.parentId)
+    .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+}
+
+function previewSiblingVariant(direction: -1 | 1) {
+  const baseNode = previewLineageNode.value ?? activeImageNode.value;
+  if (!baseNode) return;
+
+  const siblings = getSiblingVariants(baseNode.id);
+  if (siblings.length < 2) return;
+
+  const position = siblings.findIndex(sibling => sibling.id === baseNode.id);
+  const target = siblings[clampIndex(position + direction, 0, siblings.length - 1)];
+  if (!target || target.id === baseNode.id) return;
+
+  previewLineageOverride.value = buildNodeLineage(store.nodes, target.id);
+  showLineagePreview(previewLineageOverride.value.length - 1);
 }
 
 function hideLineagePreview() {
@@ -934,6 +983,8 @@ function handleGlobalKeyDown(e: KeyboardEvent) {
   const isSpace = e.code === 'Space' || e.key === ' ';
   const isArrowUp = e.key === 'ArrowUp';
   const isArrowDown = e.key === 'ArrowDown';
+  const isArrowLeft = e.key === 'ArrowLeft';
+  const isArrowRight = e.key === 'ArrowRight';
   const isUndo = (e.ctrlKey || e.metaKey) && !e.shiftKey && key === 'z';
   const isBrushModeToggle = key === 'x';
 
@@ -1039,13 +1090,22 @@ function handleGlobalKeyDown(e: KeyboardEvent) {
     if (!canUseParentShortcut(e.target)) return;
     if (!isHoldingParentPreviewKey.value || suppressParentPreviewUntilKeyup.value) return;
 
-    const currentPreviewIndex = previewLineageIndex.value ?? Math.max(0, activeLineageCurrentIndex.value - 1);
+    const currentPreviewIndex = previewLineageIndex.value ?? Math.max(0, previewChainCurrentIndex.value - 1);
     const nextIndex = isArrowUp
       ? currentPreviewIndex - 1
       : currentPreviewIndex + 1;
 
     e.preventDefault();
     showLineagePreview(nextIndex);
+    return;
+  }
+
+  if (isArrowLeft || isArrowRight) {
+    if (!isHoldingParentPreviewKey.value || suppressParentPreviewUntilKeyup.value) return;
+    if (!props.isActive || props.isShortcutSuspended || isGenerating.value || isTypingTarget(e.target)) return;
+
+    e.preventDefault();
+    previewSiblingVariant(isArrowRight ? 1 : -1);
     return;
   }
 
@@ -1133,7 +1193,7 @@ watch(() => store.activeNodeId, () => {
       class="absolute top-4 left-1/2 -translate-x-1/2 z-50 bg-surface/80 backdrop-blur-md px-4 py-2 rounded-full border border-border flex items-center gap-4 text-sm shadow-xl tooltip-container">
       <template v-if="isShowingParentPreview && previewLineageNode">
         <span class="text-[11px] text-textMuted tracking-wide">
-          {{ previewLineageLabel }}: <span class="text-textMain font-semibold">Up/Down</span> to navigate,
+          {{ previewLineageLabel }}: <span class="text-textMain font-semibold">Up/Down</span> to navigate<template v-if="previewSiblingInfo">, <span class="text-textMain font-semibold">Left/Right</span> for variations</template>,
           release <span class="text-textMain font-semibold">A</span> to return,
           press <span class="text-textMain font-semibold">Space</span> to restore this version
         </span>
@@ -1195,7 +1255,7 @@ watch(() => store.activeNodeId, () => {
             <div class="absolute left-[29px] top-10 bottom-5 w-px bg-gradient-to-b from-primary/40 via-border to-primary/20 pointer-events-none"></div>
             <div class="relative flex flex-col gap-3 max-h-[calc(100vh-14rem)] overflow-y-auto pr-1">
               <button
-                v-for="(node, index) in activeLineageNodes"
+                v-for="(node, index) in previewChainNodes"
                 :key="node.id"
                 class="relative flex items-start gap-3 text-left transition-colors rounded-xl p-1"
                 :class="previewLineageNode?.id === node.id
