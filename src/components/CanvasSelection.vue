@@ -243,6 +243,51 @@ const stageStyle = computed(() => {
   };
 });
 
+// The validate/cancel toolbar lives in container space (outside the zoomed
+// stage) and is clamped so it stays reachable even when the selection fills
+// or extends past the viewport (e.g. double-click select-all).
+const CROP_TOOLBAR_WIDTH = 128;
+const CROP_TOOLBAR_HEIGHT = 40;
+const CROP_TOOLBAR_MARGIN = 8;
+
+const cropToolbarStyle = computed(() => {
+  const stage = renderBox.value;
+  if (!stage || boxMetrics.value.w <= 0) return { display: 'none' };
+
+  const viewWidth = containerSize.value.width;
+  const viewHeight = containerSize.value.height;
+  if (viewWidth < 1 || viewHeight < 1) return { display: 'none' };
+
+  const toViewX = (x: number) => stage.x + panOffset.value.x + x * zoom.value;
+  const toViewY = (y: number) => stage.y + panOffset.value.y + y * zoom.value;
+
+  const boxLeft = toViewX(boxMetrics.value.x);
+  const boxRight = toViewX(boxMetrics.value.x + boxMetrics.value.w);
+  const boxTop = toViewY(boxMetrics.value.y);
+  const boxBottom = toViewY(boxMetrics.value.y + boxMetrics.value.h);
+  const centerX = (boxLeft + boxRight) / 2;
+
+  // Prefer just below the selection, fall back to above it, then clamp.
+  let top = boxBottom + 12;
+  if (top + CROP_TOOLBAR_HEIGHT > viewHeight - CROP_TOOLBAR_MARGIN) {
+    const aboveTop = boxTop - CROP_TOOLBAR_HEIGHT - 12;
+    if (aboveTop >= CROP_TOOLBAR_MARGIN) {
+      top = aboveTop;
+    }
+  }
+  top = Math.min(
+    Math.max(top, CROP_TOOLBAR_MARGIN),
+    Math.max(CROP_TOOLBAR_MARGIN, viewHeight - CROP_TOOLBAR_HEIGHT - CROP_TOOLBAR_MARGIN)
+  );
+
+  const left = Math.max(
+    CROP_TOOLBAR_MARGIN,
+    Math.min(centerX - CROP_TOOLBAR_WIDTH / 2, viewWidth - CROP_TOOLBAR_WIDTH - CROP_TOOLBAR_MARGIN)
+  );
+
+  return { left: `${left}px`, top: `${top}px` };
+});
+
 function emitViewState() {
   emit('update:view', {
     zoom: zoom.value,
@@ -1406,44 +1451,6 @@ defineExpose({
           :style="{ left: boxMetrics.x + 'px', top: boxMetrics.y + 'px', width: boxMetrics.w + 'px', height: boxMetrics.h + 'px', boxShadow: '0 0 0 9999px rgba(0,0,0,0.6)' }"
           @mousedown.stop="startDrag">
 
-          <div v-if="mode === 'idle'" class="absolute -bottom-14 left-1/2 -translate-x-1/2 flex gap-2" style="isolation: isolate;">
-            <template v-if="hasExplicitPrimaryReference">
-              <div class="relative">
-                <button
-                  @mousedown.stop.prevent="finalizeCrop('replace-primary')"
-                  class="bg-primary hover:bg-primaryHover text-[#000] p-2 rounded-full shadow-[0_4px_15px_rgba(250,204,21,0.4)] transition-colors pointer-events-auto"
-                  title="Replace Ref 1 with this selection">
-                  <Check :size="18" stroke-width="3" />
-                </button>
-                <span class="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-yellow-300 text-[#000] flex items-center justify-center shadow pointer-events-none">
-                  <Star :size="10" class="fill-current" />
-                </span>
-              </div>
-              <button
-                @mousedown.stop.prevent="finalizeCrop('add-secondary')"
-                class="p-2 rounded-full shadow-[0_4px_15px_rgba(59,130,246,0.25)] transition-colors pointer-events-auto"
-                :class="canAddSecondaryReference
-                  ? 'bg-sky-400 hover:bg-sky-300 text-[#04111f]'
-                  : 'bg-surface text-textMuted border border-border opacity-50 cursor-not-allowed'"
-                :disabled="!canAddSecondaryReference"
-                :title="canAddSecondaryReference
-                  ? 'Keep Ref 1 and add this selection as an extra reference'
-                  : 'Reference limit reached. Remove one before adding another'">
-                <Plus :size="18" stroke-width="3" />
-              </button>
-            </template>
-            <button
-              v-else
-              @mousedown.stop.prevent="finalizeCrop('replace-primary')"
-              class="bg-primary hover:bg-primaryHover text-[#000] p-2 rounded-full shadow-[0_4px_15px_rgba(250,204,21,0.4)] transition-colors pointer-events-auto"
-              title="Set this selection as Ref 1">
-              <Check :size="18" stroke-width="3" />
-            </button>
-            <button @mousedown.stop.prevent="cancelCrop" class="bg-surface hover:bg-red-500 hover:text-white text-textMuted border border-border p-2 rounded-full shadow-[0_4px_15px_rgba(0,0,0,0.5)] transition-colors pointer-events-auto" title="Cancel Selection">
-              <XIcon :size="18" stroke-width="3" />
-            </button>
-          </div>
-
           <div class="absolute -top-1.5 -left-1.5 w-3 h-3 bg-white border border-black cursor-nwse-resize rounded-full pointer-events-auto" @mousedown.stop="startResize('nw', $event)"></div>
           <div class="absolute -top-1.5 -right-1.5 w-3 h-3 bg-white border border-black cursor-nesw-resize rounded-full pointer-events-auto" @mousedown.stop="startResize('ne', $event)"></div>
           <div class="absolute -bottom-1.5 -left-1.5 w-3 h-3 bg-white border border-black cursor-nesw-resize rounded-full pointer-events-auto" @mousedown.stop="startResize('sw', $event)"></div>
@@ -1451,5 +1458,47 @@ defineExpose({
         </div>
       </div>
     </template>
+
+    <div
+      v-if="renderBox && !props.maskEditEnabled && boxMetrics.w > 1 && mode === 'idle'"
+      class="absolute z-40 flex gap-2"
+      :style="cropToolbarStyle"
+      style="isolation: isolate;">
+      <template v-if="hasExplicitPrimaryReference">
+        <div class="relative">
+          <button
+            @mousedown.stop.prevent="finalizeCrop('replace-primary')"
+            class="bg-primary hover:bg-primaryHover text-[#000] p-2 rounded-full shadow-[0_4px_15px_rgba(250,204,21,0.4)] transition-colors"
+            title="Replace Ref 1 with this selection">
+            <Check :size="18" stroke-width="3" />
+          </button>
+          <span class="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-yellow-300 text-[#000] flex items-center justify-center shadow pointer-events-none">
+            <Star :size="10" class="fill-current" />
+          </span>
+        </div>
+        <button
+          @mousedown.stop.prevent="finalizeCrop('add-secondary')"
+          class="p-2 rounded-full shadow-[0_4px_15px_rgba(59,130,246,0.25)] transition-colors"
+          :class="canAddSecondaryReference
+            ? 'bg-sky-400 hover:bg-sky-300 text-[#04111f]'
+            : 'bg-surface text-textMuted border border-border opacity-50 cursor-not-allowed'"
+          :disabled="!canAddSecondaryReference"
+          :title="canAddSecondaryReference
+            ? 'Keep Ref 1 and add this selection as an extra reference'
+            : 'Reference limit reached. Remove one before adding another'">
+          <Plus :size="18" stroke-width="3" />
+        </button>
+      </template>
+      <button
+        v-else
+        @mousedown.stop.prevent="finalizeCrop('replace-primary')"
+        class="bg-primary hover:bg-primaryHover text-[#000] p-2 rounded-full shadow-[0_4px_15px_rgba(250,204,21,0.4)] transition-colors"
+        title="Set this selection as Ref 1">
+        <Check :size="18" stroke-width="3" />
+      </button>
+      <button @mousedown.stop.prevent="cancelCrop" class="bg-surface hover:bg-red-500 hover:text-white text-textMuted border border-border p-2 rounded-full shadow-[0_4px_15px_rgba(0,0,0,0.5)] transition-colors" title="Cancel Selection">
+        <XIcon :size="18" stroke-width="3" />
+      </button>
+    </div>
   </div>
 </template>
