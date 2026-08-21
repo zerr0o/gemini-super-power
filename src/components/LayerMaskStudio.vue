@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { Brush, Eye, EyeOff, RotateCcw } from 'lucide-vue-next';
+import { Eye, EyeOff, Layers, RotateCcw } from 'lucide-vue-next';
 import { useAppStore } from '../stores/appStore';
 import type { BranchLayerStack } from '../services/layerExport';
 import { canvasToDataUrl, createAlphaMaskCanvas, createMaskCanvas, loadCachedImage } from '../services/layerRendering';
@@ -69,6 +69,11 @@ const canvasMetrics = computed(() => {
     offsetY: Math.round((containerSize.value.height - drawHeight) / 2),
   };
 });
+
+function rangeFillStyle(value: number, min: number, max: number): Record<string, string> {
+  const ratio = (value - min) / Math.max(1e-6, max - min);
+  return { '--range-fill': `${Math.round(Math.min(1, Math.max(0, ratio)) * 100)}%` };
+}
 
 function isTypingTarget(target: EventTarget | null) {
   const el = target as HTMLElement | null;
@@ -428,130 +433,199 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="bg-surface border border-border rounded-2xl p-5 flex flex-col gap-4">
-    <div class="flex items-center justify-between gap-4">
-      <div class="flex items-center gap-2">
-        <Brush :size="16" class="text-primary" />
-        <h3 class="font-semibold">Layer Mask Studio</h3>
+  <div class="grid grid-cols-1 xl:grid-cols-[248px_1fr] gap-5 min-h-[560px]">
+    <aside
+      v-if="stack && stack.layers.length > 0"
+      class="rounded-2xl border border-border bg-surface/60 backdrop-blur-sm p-3 flex flex-col gap-3 self-start max-h-[calc(100vh-17rem)]">
+      <div class="flex items-center justify-between px-1 pt-1">
+        <span class="text-[10px] uppercase tracking-[0.18em] text-textMuted">Layers</span>
+        <span class="text-[10px] text-textMuted/70 tabular-nums">{{ stack.layers.length }}</span>
       </div>
-      <div v-if="selectedLayer" class="text-xs text-textMuted">
-        {{ selectedLayer.width }} x {{ selectedLayer.height }}
-      </div>
-    </div>
 
-    <template v-if="stack && stack.layers.length > 0">
-      <div class="grid grid-cols-1 xl:grid-cols-[220px_1fr] gap-4 min-h-[560px]">
-        <div ref="layerListRef" class="rounded-2xl border border-border bg-background/40 p-3 flex flex-col gap-2 overflow-y-auto">
+      <div ref="layerListRef" class="flex flex-col gap-2 overflow-y-auto pr-0.5 -mr-0.5">
+        <button
+          v-for="(layer, index) in stack.layers"
+          :key="layer.nodeId"
+          class="relative group rounded-xl border text-left p-2 transition-colors flex items-center gap-3"
+          :class="selectedLayerNodeId === layer.nodeId
+            ? 'border-primary bg-primary/10 shadow-[0_0_18px_rgba(250,204,21,0.12)]'
+            : 'border-border bg-background/40 hover:border-primary/50 hover:bg-surfaceHover/40'"
+          @click="selectedLayerNodeId = layer.nodeId">
+          <span
+            class="absolute -top-1.5 -left-1.5 w-4 h-4 rounded-full bg-background border border-border text-[9px] leading-none flex items-center justify-center text-textMuted"
+            :class="selectedLayerNodeId === layer.nodeId ? 'border-primary/60 text-primary' : ''">
+            {{ index + 1 }}
+          </span>
+          <div class="relative shrink-0 w-12 h-12 rounded-lg overflow-hidden border border-border bg-black">
+            <img :src="layer.sourceDataUrl" class="w-full h-full object-contain" draggable="false" />
+            <span
+              v-if="store.nodes.find(node => node.id === layer.nodeId)?.layerMask"
+              class="absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-primary shadow-[0_0_10px_rgba(250,204,21,0.5)]">
+            </span>
+          </div>
+          <div class="min-w-0 flex-1">
+            <p
+              class="text-[10px] uppercase tracking-[0.16em]"
+              :class="selectedLayerNodeId === layer.nodeId ? 'text-primary/90' : 'text-textMuted'">
+              {{ layer.kind }}
+            </p>
+            <p class="mt-1 text-xs leading-snug text-textMain line-clamp-2">
+              {{ layer.prompt || (index === 0 ? 'Base Image' : 'Untitled layer') }}
+            </p>
+          </div>
+        </button>
+      </div>
+    </aside>
+
+    <section
+      v-if="stack && stack.layers.length > 0"
+      class="rounded-2xl border border-border bg-surface/60 backdrop-blur-sm p-4 flex flex-col gap-4 min-h-0">
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <div class="inline-flex items-center rounded-xl border border-border bg-background/60 p-1">
           <button
-            v-for="(layer, index) in stack.layers"
-            :key="layer.nodeId"
-            class="rounded-xl border text-left p-2 transition-colors flex items-center gap-3"
-            :class="selectedLayerNodeId === layer.nodeId
-              ? 'border-primary bg-primary/10'
-              : 'border-border bg-surfaceHover/40 hover:border-primary/50'"
-            @click="selectedLayerNodeId = layer.nodeId">
-            <div class="relative shrink-0 w-14 h-14 rounded-lg overflow-hidden border border-border bg-black">
-              <img :src="layer.sourceDataUrl" class="w-full h-full object-contain" draggable="false" />
-              <span
-                v-if="store.nodes.find(node => node.id === layer.nodeId)?.layerMask"
-                class="absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-primary shadow-[0_0_10px_rgba(250,204,21,0.5)]">
-              </span>
-            </div>
-            <div class="min-w-0 flex-1">
-              <p class="text-[10px] uppercase tracking-[0.18em] text-textMuted">
-                {{ layer.kind }}
-              </p>
-              <p class="mt-1 text-sm text-textMain line-clamp-2">
-                {{ layer.prompt || (index === 0 ? 'Base Image' : 'Untitled layer') }}
-              </p>
-            </div>
+            class="px-3 py-1.5 rounded-lg text-xs transition-colors flex items-center gap-2"
+            :class="brushMode === 'hide'
+              ? 'bg-primary/10 text-primary'
+              : 'text-textMuted hover:text-textMain'"
+            :style="brushMode === 'hide' ? 'box-shadow: inset 0 0 0 1px rgba(250,204,21,0.55);' : ''"
+            title="Paint hides this layer (black mask)"
+            @click="brushMode = 'hide'">
+            <span class="w-2.5 h-2.5 rounded-[4px] bg-black border border-white/30"></span>
+            Hide
+          </button>
+          <button
+            class="px-3 py-1.5 rounded-lg text-xs transition-colors flex items-center gap-2"
+            :class="brushMode === 'reveal'
+              ? 'bg-primary/10 text-primary'
+              : 'text-textMuted hover:text-textMain'"
+            :style="brushMode === 'reveal' ? 'box-shadow: inset 0 0 0 1px rgba(250,204,21,0.55);' : ''"
+            title="Paint reveals this layer (white mask)"
+            @click="brushMode = 'reveal'">
+            <span class="w-2.5 h-2.5 rounded-[4px] bg-white"></span>
+            Reveal
           </button>
         </div>
+        <kbd class="px-1 py-0.5 rounded bg-background/60 border border-border/50 text-[9px] text-textMuted -ml-1">X</kbd>
 
-        <div class="rounded-2xl border border-border bg-background/40 p-4 flex flex-col gap-4 min-h-0">
-          <div class="flex flex-wrap items-center gap-3">
-            <div class="inline-flex rounded-xl border border-border overflow-hidden">
-              <button
-                class="px-3 py-1.5 text-xs transition-colors"
-                :class="brushMode === 'hide' ? 'bg-primary text-[#000] font-semibold' : 'bg-background text-textMuted hover:text-primary'"
-                @click="brushMode = 'hide'">
-                Hide Black
-              </button>
-              <button
-                class="px-3 py-1.5 text-xs transition-colors"
-                :class="brushMode === 'reveal' ? 'bg-primary text-[#000] font-semibold' : 'bg-background text-textMuted hover:text-primary'"
-                @click="brushMode = 'reveal'">
-                Reveal White
-              </button>
-            </div>
+        <div class="mx-1 w-px h-5 bg-border"></div>
 
-            <button
-              class="px-3 py-1.5 rounded-xl border text-xs transition-colors flex items-center gap-2"
-              :class="isMaskViewEnabled ? 'border-primary text-primary bg-primary/10' : 'border-border text-textMuted hover:text-primary hover:border-primary/50'"
-              @click="isMaskViewEnabled = !isMaskViewEnabled">
-              <Eye v-if="isMaskViewEnabled" :size="13" />
-              <EyeOff v-else :size="13" />
-              {{ isMaskViewEnabled ? 'Mask View' : 'Layer View' }}
-            </button>
+        <button
+          class="px-3 py-1.5 rounded-xl border text-xs transition-colors flex items-center gap-2"
+          :class="isMaskViewEnabled
+            ? 'border-primary text-primary bg-primary/10'
+            : 'border-border text-textMuted hover:text-primary hover:border-primary/50'"
+          @click="isMaskViewEnabled = !isMaskViewEnabled">
+          <Eye v-if="isMaskViewEnabled" :size="13" />
+          <EyeOff v-else :size="13" />
+          {{ isMaskViewEnabled ? 'Mask View' : 'Layer View' }}
+        </button>
 
-            <button
-              class="px-3 py-1.5 rounded-xl border border-border text-xs text-textMuted hover:text-primary hover:border-primary/50 transition-colors flex items-center gap-2"
-              @click="resetMask">
-              <RotateCcw :size="13" />
-              Reset Mask
-            </button>
-          </div>
+        <button
+          class="px-3 py-1.5 rounded-xl border text-xs transition-colors flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
+          :class="selectedLayerHasMask || hasDirtyMask
+            ? 'border-border text-textMuted hover:text-red-300 hover:border-red-400/50'
+            : 'border-border text-textMuted/50'"
+          :disabled="!selectedLayerHasMask && !hasDirtyMask"
+          @click="resetMask">
+          <RotateCcw :size="13" />
+          Reset
+        </button>
 
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div class="rounded-xl border border-border bg-background/50 p-3">
-              <div class="flex items-center justify-between text-[11px] text-textMuted">
-                <span>Brush Radius</span>
-                <span>{{ brushRadius }} px</span>
-              </div>
-              <input v-model.number="brushRadius" type="range" min="4" max="256" step="1" class="w-full mt-2 accent-yellow-400" />
-            </div>
-            <div class="rounded-xl border border-border bg-background/50 p-3">
-              <div class="flex items-center justify-between text-[11px] text-textMuted">
-                <span>Brush Hardness</span>
-                <span>{{ Math.round(brushHardness * 100) }}%</span>
-              </div>
-              <input v-model.number="brushHardness" type="range" min="0" max="1" step="0.01" class="w-full mt-2 accent-yellow-400" />
-            </div>
-          </div>
-
-          <div class="flex items-center justify-between text-xs text-textMuted">
-            <span>
-              {{ selectedLayerIndex >= 0 ? `Layer ${selectedLayerIndex + 1} / ${stack.layers.length}` : 'No layer selected' }}
-            </span>
-            <span>
-              {{ selectedLayerHasMask ? 'Mask saved' : 'No saved mask yet' }}
-            </span>
-          </div>
-
-          <div ref="renderSurfaceRef" class="flex-1 min-h-[360px] rounded-2xl border border-border bg-[#121212] overflow-hidden relative mask-editor-surface">
-            <canvas
-              v-if="!loadError"
-              ref="canvasRef"
-              class="w-full h-full touch-none select-none"
-              @pointerdown.prevent="handlePointerDown"
-              @pointermove.prevent="handlePointerMove"
-              @pointerup.prevent="handlePointerUp"
-              @pointercancel.prevent="handlePointerUp"
-              @pointerleave="handlePointerLeave" />
-            <div
-              v-else
-              class="absolute inset-0 flex items-center justify-center text-center px-6 text-sm text-red-200 bg-red-500/10">
-              {{ loadError }}
-            </div>
-          </div>
+        <div class="ml-auto flex items-center gap-2">
+          <span
+            v-if="hasDirtyMask"
+            class="inline-flex items-center gap-1.5 rounded-full border border-primary/40 bg-primary/10 px-2 py-0.5 text-[10px] text-primary">
+            <span class="w-1.5 h-1.5 rounded-full bg-primary animate-pulse"></span>
+            Unsaved
+          </span>
+          <span
+            v-else-if="selectedLayerHasMask"
+            class="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2 py-0.5 text-[10px] text-emerald-300">
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+            Mask saved
+          </span>
+          <span
+            v-else
+            class="inline-flex items-center gap-1.5 rounded-full border border-border/60 bg-background/60 px-2 py-0.5 text-[10px] text-textMuted/80">
+            <span class="w-1.5 h-1.5 rounded-full bg-border"></span>
+            No mask yet
+          </span>
         </div>
       </div>
-    </template>
 
-    <div v-else class="rounded-xl border border-dashed border-border bg-background/40 p-6 text-sm text-textMuted">
-      Select a node with a branch to start editing layer masks.
+      <div class="rounded-xl border border-border bg-background/50 px-4 py-3 flex flex-col sm:flex-row sm:items-center gap-x-6 gap-y-3">
+        <div class="flex items-center gap-3 flex-1 min-w-[220px]">
+          <span class="w-16 shrink-0 text-[10px] uppercase tracking-[0.16em] text-textMuted">Radius</span>
+          <input
+            v-model.number="brushRadius"
+            type="range" min="4" max="256" step="1"
+            class="mask-range flex-1"
+            :style="rangeFillStyle(brushRadius, 4, 256)" />
+          <span class="w-14 text-right text-xs text-primary tabular-nums">{{ brushRadius }} px</span>
+        </div>
+        <div class="flex items-center gap-3 flex-1 min-w-[220px]">
+          <span class="w-16 shrink-0 text-[10px] uppercase tracking-[0.16em] text-textMuted">Hardness</span>
+          <input
+            v-model.number="brushHardness"
+            type="range" min="0" max="1" step="0.01"
+            class="mask-range flex-1"
+            :style="rangeFillStyle(brushHardness, 0, 1)" />
+          <span class="w-14 text-right text-xs text-primary tabular-nums">{{ Math.round(brushHardness * 100) }}%</span>
+        </div>
+      </div>
+
+      <div
+        ref="renderSurfaceRef"
+        class="relative flex-1 min-h-[360px] rounded-2xl border border-border overflow-hidden mask-editor-surface shadow-[inset_0_0_0_1px_rgba(255,255,255,0.03)]">
+        <canvas
+          v-if="!loadError"
+          ref="canvasRef"
+          class="absolute inset-0 w-full h-full touch-none select-none"
+          @pointerdown.prevent="handlePointerDown"
+          @pointermove.prevent="handlePointerMove"
+          @pointerup.prevent="handlePointerUp"
+          @pointercancel.prevent="handlePointerUp"
+          @pointerleave="handlePointerLeave" />
+        <div
+          v-else
+          class="absolute inset-0 flex flex-col items-center justify-center gap-2 text-center px-6 text-sm text-red-200 bg-red-500/10">
+          <span class="text-[10px] uppercase tracking-[0.18em] text-red-300/80">Load failed</span>
+          {{ loadError }}
+        </div>
+
+        <div
+          v-if="selectedLayer && !loadError"
+          class="absolute top-3 right-3 rounded-lg bg-background/70 backdrop-blur-md border border-border/60 px-2 py-1 text-[10px] text-textMuted tabular-nums pointer-events-none">
+          {{ selectedLayer.width }} × {{ selectedLayer.height }}
+        </div>
+
+        <div
+          v-if="pointerPreview?.inside && !loadError"
+          class="absolute bottom-3 left-3 rounded-lg bg-background/70 backdrop-blur-md border border-border/60 px-2 py-1 text-[10px] text-textMuted flex items-center gap-1.5 pointer-events-none">
+          <span
+            class="w-2 h-2 rounded-full"
+            :class="brushMode === 'hide' ? 'bg-black border border-white/40' : 'bg-white'"></span>
+          {{ brushMode === 'hide' ? 'Hide' : 'Reveal' }} · {{ brushRadius }} px
+        </div>
+
+        <div
+          v-if="selectedLayer"
+          class="absolute bottom-3 right-3 rounded-lg bg-background/70 backdrop-blur-md border border-border/60 px-2 py-1 text-[10px] text-textMuted pointer-events-none">
+          Layer {{ selectedLayerIndex >= 0 ? selectedLayerIndex + 1 : '–' }} / {{ stack.layers.length }}
+        </div>
+      </div>
+    </section>
+
+    <div
+      v-else
+      class="xl:col-span-2 rounded-2xl border border-dashed border-border bg-surface/40 p-10 flex flex-col items-center justify-center gap-2 text-center">
+      <Layers :size="22" class="text-textMuted/60" />
+      <p class="text-sm text-textMuted">No layers to mask yet</p>
+      <p class="text-xs text-textMuted/70 max-w-sm">
+        Generate at least one image in the Generation tab, then come back to paint per-layer hide/reveal masks for exports.
+      </p>
     </div>
-  </section>
+  </div>
 </template>
 
 <style scoped>
@@ -563,5 +637,50 @@ onBeforeUnmount(() => {
     linear-gradient(-45deg, transparent 75%, rgba(255, 255, 255, 0.04) 75%);
   background-size: 24px 24px;
   background-position: 0 0, 0 12px, 12px -12px, -12px 0;
+}
+
+.mask-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--color-primary) var(--range-fill, 50%),
+    rgba(255, 255, 255, 0.09) var(--range-fill, 50%)
+  );
+  outline: none;
+  cursor: pointer;
+}
+
+.mask-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--color-primary);
+  border: 2px solid var(--color-background);
+  box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.35), 0 2px 6px rgba(0, 0, 0, 0.5);
+  transition: box-shadow 120ms ease-out;
+}
+
+.mask-range:hover::-webkit-slider-thumb,
+.mask-range:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.6), 0 0 12px rgba(250, 204, 21, 0.35);
+}
+
+.mask-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--color-primary);
+  border: 2px solid var(--color-background);
+  box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.35), 0 2px 6px rgba(0, 0, 0, 0.5);
+}
+
+.mask-range:focus-visible {
+  outline: 1px solid rgba(250, 204, 21, 0.5);
+  outline-offset: 3px;
 }
 </style>

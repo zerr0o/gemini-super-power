@@ -30,7 +30,7 @@ watchEffect(async () => {
     <div class="flex items-end justify-between gap-6 border-b border-border pb-4">
       <div>
         <h2 class="text-2xl font-semibold text-textMain">Layer Mask Studio</h2>
-        <p class="text-sm text-textMuted mt-1">Edit saved layer masks from the active branch in a dedicated workspace.</p>
+        <p class="text-sm text-textMuted mt-1">Paint per-layer hide/reveal masks across the active branch.</p>
       </div>
 
       <div v-if="stackSummary" class="flex items-center gap-3 text-sm text-textMuted">
@@ -51,8 +51,9 @@ watchEffect(async () => {
         :active-node-id="store.activeNodeId" />
     </template>
 
-    <div v-else class="rounded-2xl border border-dashed border-border bg-surface/40 p-8 text-center text-textMuted">
-      Select an image node with a branch to start editing masks.
+    <div v-else class="rounded-2xl border border-dashed border-border bg-surface/40 p-10 text-center">
+      <p class="text-sm text-textMuted">No branch selected</p>
+      <p class="text-xs text-textMuted/70 mt-1">Pick a node in Generation or History to load its layers here.</p>
     </div>
   </div>
 </template>
