@@ -69,7 +69,6 @@ const supportedAspectRatios = computed(() => getSupportedAspectRatios(model.valu
 const supportedResolutions = computed(() => getSupportedResolutions(model.value));
 const activeImageNode = computed(() => store.nodes.find(n => n.id === store.activeNodeId) || null);
 const activeLineageNodes = computed(() => buildNodeLineage(store.nodes, store.activeNodeId));
-const activeLineageCurrentIndex = computed(() => Math.max(0, activeLineageNodes.value.length - 1));
 const activeLineageMaskVersion = computed(() =>
   activeLineageNodes.value.map(node => `${node.id}:${node.layerMask?.updatedAt ?? 0}`).join('|')
 );
@@ -100,24 +99,71 @@ const hasSelectionZone = computed(() => selectionNaturalW.value > 0 && selection
 const isPrimaryReferenceFullImageFallback = computed(() =>
   isPrimaryReferenceImplicit.value && !hasSelectionZone.value
 );
-const previewLineageIndex = ref<number | null>(null);
-// When hopping between sibling branches (Left/Right while holding A) the preview
-// leaves the active lineage and follows the selected variant's own chain.
-const previewLineageOverride = ref<ImageNode[] | null>(null);
-const previewChainNodes = computed(() => previewLineageOverride.value ?? activeLineageNodes.value);
-const previewChainCurrentIndex = computed(() =>
-  previewLineageOverride.value
-    ? previewChainNodes.value.length - 1
-    : activeLineageCurrentIndex.value
+// The A-hold previewer mirrors the two-axis history graph: rows are
+// generations (Up/Down), tiles within a row are sibling variations
+// (Left/Right). One piece of state drives everything: the previewed node.
+const previewedNodeId = ref<string | null>(null);
+const previewPathNodes = computed(() =>
+  previewedNodeId.value ? buildNodeLineage(store.nodes, previewedNodeId.value) : []
 );
-const previewLineageNode = computed(() => {
-  if (previewLineageIndex.value === null) return null;
-  return previewChainNodes.value[previewLineageIndex.value] || null;
+const previewLineageNode = computed(() =>
+  previewPathNodes.value[previewPathNodes.value.length - 1] ?? null
+);
+
+const nodesByParent = computed(() => {
+  const map = new Map<string | null, ImageNode[]>();
+  for (const node of store.nodes) {
+    const key = node.parentId ?? null;
+    const list = map.get(key) ?? [];
+    list.push(node);
+    map.set(key, list);
+  }
+  for (const list of map.values()) {
+    list.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  }
+  return map;
 });
+
+function siblingsOfParent(parentId: string | null): ImageNode[] {
+  return nodesByParent.value.get(parentId) ?? [];
+}
+
+interface PreviewRow {
+  ids: string[];
+  selectedId: string | null;
+  isChildRow: boolean;
+}
+
+const previewRows = computed<PreviewRow[]>(() => {
+  const path = previewPathNodes.value;
+  if (path.length === 0) return [];
+
+  const rows: PreviewRow[] = [];
+  let parentId: string | null = null;
+  for (const pathNode of path) {
+    rows.push({
+      ids: siblingsOfParent(parentId).map(node => node.id),
+      selectedId: pathNode.id,
+      isChildRow: false,
+    });
+    parentId = pathNode.id;
+  }
+
+  const children = siblingsOfParent(parentId);
+  if (children.length > 0) {
+    rows.push({ ids: children.map(node => node.id), selectedId: null, isChildRow: true });
+  }
+  return rows;
+});
+
+function selectPreviewTile(tileId: string) {
+  previewedNodeId.value = tileId;
+}
+
 const previewSiblingInfo = computed(() => {
   const node = previewLineageNode.value;
   if (!node) return null;
-  const siblings = getSiblingVariants(node.id);
+  const siblings = siblingsOfParent(node.parentId ?? null);
   if (siblings.length < 2) return null;
   const position = siblings.findIndex(sibling => sibling.id === node.id);
   return { index: position + 1, total: siblings.length };
@@ -132,24 +178,26 @@ const previewLineageImageSrc = computed(() => {
 });
 const previewLineageLabel = computed(() => {
   const previewNode = previewLineageNode.value;
-  const previewIndex = previewLineageIndex.value;
-  if (!previewNode || previewIndex === null) return '';
+  if (!previewNode) return '';
 
-  const chainLength = previewChainNodes.value.length;
   let label: string;
-  if (previewIndex === 0) {
-    label = `Root ${previewIndex + 1}/${chainLength}`;
-  } else if (!previewLineageOverride.value && previewIndex === activeLineageCurrentIndex.value) {
-    label = `Current ${previewIndex + 1}/${chainLength}`;
+  if (previewPathNodes.value.length === 1) {
+    label = 'Root';
+  } else if (previewNode.id === activeImageNode.value?.id) {
+    label = 'Current';
   } else {
-    label = `Node ${previewIndex + 1}/${chainLength}`;
+    label = `Step ${previewPathNodes.value.length}`;
   }
 
   const siblings = previewSiblingInfo.value;
   return siblings ? `Var ${siblings.index}/${siblings.total} · ${label}` : label;
 });
+
+const previewTileCount = computed(() =>
+  previewRows.value.reduce((sum, row) => sum + row.ids.length, 0)
+);
 const isShowingLineageTimeline = computed(() =>
-  isShowingParentPreview.value && previewChainNodes.value.length > 1
+  isShowingParentPreview.value && previewTileCount.value > 1
 );
 const workspaceName = computed(() => store.activeWorkspace?.name || 'workspace');
 const editableMaskLayers = computed<MaskEditableLayer[]>(() =>
@@ -380,10 +428,9 @@ function getNodePreviewImage(
     || node.blobBase64;
 }
 
-function getLineageNodeRole(index: number) {
-  if (index === 0) return 'Root';
-  if (!previewLineageOverride.value && index === activeLineageCurrentIndex.value) return 'Current';
-  return `Step ${index + 1}`;
+function tilePreview(tileId: string) {
+  const node = store.nodes.find(candidate => candidate.id === tileId);
+  return node ? getNodePreviewImage(node) : '';
 }
 
 function clampIndex(value: number, min: number, max: number) {
@@ -398,27 +445,59 @@ function removePrimaryReference() {
   selectionNaturalH.value = 0;
 }
 
-function showLineagePreview(index: number) {
-  const maxIndex = previewChainCurrentIndex.value;
-  previewLineageIndex.value = clampIndex(index, 0, maxIndex);
+function startLineagePreview() {
+  const path = activeLineageNodes.value;
+  if (path.length === 0) return;
+  // Open one step up from the current node; at the root, preview the root.
+  const target = path.length > 1 ? path[path.length - 2] : path[0];
+  previewedNodeId.value = target.id;
   isShowingParentPreview.value = true;
 }
 
-function getSiblingVariants(nodeId: string): ImageNode[] {
-  const node = store.nodes.find(candidate => candidate.id === nodeId);
-  if (!node) return [];
-  return store.nodes
-    .filter(candidate => candidate.parentId === node.parentId)
-    .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+function movePreviewVertical(direction: -1 | 1) {
+  const node = previewLineageNode.value;
+  if (!node) return;
+
+  if (direction === -1) {
+    const parent = node.parentId
+      ? store.nodes.find(candidate => candidate.id === node.parentId)
+      : null;
+    if (parent) previewedNodeId.value = parent.id;
+    return;
+  }
+
+  const children = siblingsOfParent(node.id);
+  if (children.length > 0) {
+    previewedNodeId.value = children[0].id;
+  }
 }
 
-const filmstripRef = ref<HTMLDivElement | null>(null);
+function movePreviewHorizontal(direction: -1 | 1) {
+  const node = previewLineageNode.value;
+  if (!node) return;
+
+  const siblings = siblingsOfParent(node.parentId ?? null);
+  if (siblings.length < 2) return;
+
+  const position = siblings.findIndex(sibling => sibling.id === node.id);
+  const target = siblings[clampIndex(position + direction, 0, siblings.length - 1)];
+  if (target && target.id !== node.id) {
+    previewedNodeId.value = target.id;
+  }
+}
+
+function hideLineagePreview() {
+  isShowingParentPreview.value = false;
+  previewedNodeId.value = null;
+}
+
+const treePanelRef = ref<HTMLDivElement | null>(null);
 const chainFallbackThumbs = ref<Record<string, string>>({});
 let chainThumbsToken = 0;
 
 // Variant branches are not part of the active branch stack, so their preview
-// composites never get preloaded. Build lightweight thumbs for whatever chain
-// is being previewed so tiles and the overlay always have a real image.
+// composites never get preloaded. Build lightweight thumbs for whatever path
+// is being previewed so every tile always has a real image.
 async function ensureChainFallbackThumbs(nodes: ImageNode[]) {
   const token = ++chainThumbsToken;
   const entries = await Promise.all(
@@ -442,48 +521,19 @@ async function ensureChainFallbackThumbs(nodes: ImageNode[]) {
   chainFallbackThumbs.value = next;
 }
 
-function centerPreviewedStep(smooth = true) {
-  const container = filmstripRef.value;
+function centerPreviewedStep() {
+  const panel = treePanelRef.value;
   const node = previewLineageNode.value;
-  if (!container || !node) return;
-  const el = container.querySelector<HTMLElement>(`[data-step-id="${node.id}"]`);
-  if (!el) return;
-  const target = el.offsetLeft - (container.clientWidth - el.offsetWidth) / 2;
-  container.scrollTo({ left: Math.max(0, target), behavior: smooth ? 'smooth' : 'auto' });
+  if (!panel || !node) return;
+  panel
+    .querySelector<HTMLElement>(`[data-step-id="${node.id}"]`)
+    ?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
 }
 
-watch(
-  () => previewChainNodes.value.map(node => node.id).join(':'),
-  async () => {
-    await ensureChainFallbackThumbs(previewChainNodes.value);
-    void nextTick(() => centerPreviewedStep(false));
-  },
-  { immediate: true },
-);
-
-watch(previewLineageIndex, () => {
+watch(previewedNodeId, () => {
+  void ensureChainFallbackThumbs(previewPathNodes.value);
   void nextTick(() => centerPreviewedStep());
 });
-
-function previewSiblingVariant(direction: -1 | 1) {
-  const baseNode = previewLineageNode.value ?? activeImageNode.value;
-  if (!baseNode) return;
-
-  const siblings = getSiblingVariants(baseNode.id);
-  if (siblings.length < 2) return;
-
-  const position = siblings.findIndex(sibling => sibling.id === baseNode.id);
-  const target = siblings[clampIndex(position + direction, 0, siblings.length - 1)];
-  if (!target || target.id === baseNode.id) return;
-
-  previewLineageOverride.value = buildNodeLineage(store.nodes, target.id);
-  showLineagePreview(previewLineageOverride.value.length - 1);
-}
-
-function hideLineagePreview() {
-  previewLineageIndex.value = null;
-  isShowingParentPreview.value = false;
-}
 
 function createReferenceId() {
   return `ref-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1140,11 +1190,7 @@ function handleGlobalKeyDown(e: KeyboardEvent) {
     e.preventDefault();
     isHoldingParentPreviewKey.value = true;
     if (!e.repeat && !suppressParentPreviewUntilKeyup.value) {
-      // While previewing a variant branch, step within that branch.
-      const baseIndex = previewLineageOverride.value
-        ? previewChainCurrentIndex.value
-        : activeLineageCurrentIndex.value;
-      showLineagePreview(baseIndex - 1);
+      startLineagePreview();
     }
     return;
   }
@@ -1153,13 +1199,8 @@ function handleGlobalKeyDown(e: KeyboardEvent) {
     if (!canUseParentShortcut(e.target)) return;
     if (!isHoldingParentPreviewKey.value || suppressParentPreviewUntilKeyup.value) return;
 
-    const currentPreviewIndex = previewLineageIndex.value ?? Math.max(0, previewChainCurrentIndex.value - 1);
-    const nextIndex = isArrowUp
-      ? currentPreviewIndex - 1
-      : currentPreviewIndex + 1;
-
     e.preventDefault();
-    showLineagePreview(nextIndex);
+    movePreviewVertical(isArrowUp ? -1 : 1);
     return;
   }
 
@@ -1168,7 +1209,7 @@ function handleGlobalKeyDown(e: KeyboardEvent) {
     if (!props.isActive || props.isShortcutSuspended || isGenerating.value || isTypingTarget(e.target)) return;
 
     e.preventDefault();
-    previewSiblingVariant(isArrowRight ? 1 : -1);
+    movePreviewHorizontal(isArrowRight ? 1 : -1);
     return;
   }
 
@@ -1314,34 +1355,38 @@ watch(() => store.activeNodeId, () => {
           </Transition>
           <div
             v-if="isShowingLineageTimeline"
-            class="absolute bottom-6 left-1/2 -translate-x-1/2 z-30 w-[min(880px,calc(100%-5rem))] rounded-2xl border border-border bg-surface/85 backdrop-blur-md shadow-xl p-2.5">
+            class="absolute bottom-6 left-1/2 -translate-x-1/2 z-30 w-[min(880px,calc(100%-5rem))] rounded-2xl border border-border bg-surface/85 backdrop-blur-md shadow-xl p-3">
             <div
-              ref="filmstripRef"
-              class="flex gap-2.5 overflow-x-auto py-1 px-1 gv-filmstrip-scroll">
-              <button
-                v-for="(node, index) in previewChainNodes"
-                :key="node.id"
-                :data-step-id="node.id"
-                class="shrink-0 w-28 rounded-xl border p-1.5 text-left transition-all duration-150 ease-out"
-                :class="previewLineageNode?.id === node.id
-                  ? 'border-primary bg-primary/10 shadow-[0_0_18px_rgba(250,204,21,0.25)] scale-[1.05]'
-                  : node.id === activeImageNode?.id
-                    ? 'border-green-400/50 bg-white/5'
-                    : 'border-border bg-background/40 hover:border-primary/40 hover:bg-white/5'"
-                @mouseenter="isHoldingParentPreviewKey ? showLineagePreview(index) : null">
-                <div class="h-16 w-full rounded-lg overflow-hidden border border-border/70 bg-black">
-                  <img :src="getNodePreviewImage(node)" class="h-full w-full object-cover" draggable="false" />
+              ref="treePanelRef"
+              class="flex max-h-[36vh] flex-col gap-2 overflow-y-auto pr-1 gv-filmstrip-scroll">
+              <div
+                v-for="(row, rowIndex) in previewRows"
+                :key="rowIndex"
+                class="flex items-center gap-1.5">
+                <span class="w-5 shrink-0 text-right text-[9px] tabular-nums text-textMuted/50">{{ rowIndex + 1 }}</span>
+                <div class="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5 gv-filmstrip-scroll">
+                  <button
+                    v-for="tileId in row.ids"
+                    :key="tileId"
+                    :data-step-id="tileId"
+                    class="shrink-0 rounded-lg border p-0.5 transition-all duration-150 ease-out"
+                    :class="tileId === row.selectedId
+                      ? 'border-primary bg-primary/10 shadow-[0_0_14px_rgba(250,204,21,0.28)]'
+                      : tileId === activeImageNode?.id
+                        ? 'border-green-400/50 bg-white/5'
+                        : row.isChildRow
+                          ? 'border-border/60 bg-background/30 opacity-70 hover:opacity-100 hover:border-primary/40'
+                          : 'border-border bg-background/40 hover:border-primary/40 hover:bg-white/5'"
+                    @mouseenter="isHoldingParentPreviewKey ? selectPreviewTile(tileId) : null">
+                    <img
+                      v-if="tilePreview(tileId)"
+                      :src="tilePreview(tileId)"
+                      class="h-12 w-[74px] rounded-md object-cover"
+                      draggable="false" />
+                    <div v-else class="h-12 w-[74px] rounded-md bg-black"></div>
+                  </button>
                 </div>
-                <p
-                  class="mt-1.5 text-[9px] uppercase tracking-[0.14em]"
-                  :class="previewLineageNode?.id === node.id
-                    ? 'text-primary'
-                    : node.id === activeImageNode?.id
-                      ? 'text-green-300'
-                      : 'text-textMuted'">
-                  {{ getLineageNodeRole(index) }}
-                </p>
-              </button>
+              </div>
             </div>
           </div>
 
