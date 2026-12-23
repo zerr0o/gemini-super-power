@@ -2,11 +2,11 @@ import { onScopeDispose, shallowReactive, shallowRef } from 'vue';
 import type { BranchLayerStack } from './layerExport';
 import type { PreviewJob } from '../workers/preview.worker';
 import { readBlob } from './blobStore';
-import { renderLayerComposite } from './layerRendering';
+import { renderLayerComposite, type RenderableLayer } from './layerRendering';
 
-type Layers = BranchLayerStack['layers'];
+type Layers = (RenderableLayer & { nodeId: string })[];
 
-function fit(stack: BranchLayerStack, limit: number) {
+function fit(stack: Pick<BranchLayerStack, 'documentWidth' | 'documentHeight'>, limit: number) {
   const scale = Math.min(1, limit / Math.max(stack.documentWidth, stack.documentHeight));
   return {
     scale,
@@ -30,23 +30,34 @@ function toJobLayers(layers: Layers, scale: number, save: (layer: Layers[number]
 
 const createWorker = () => new Worker(new URL('../workers/preview.worker.ts', import.meta.url), { type: 'module' });
 
-/** One small picture of a branch, away from the interface. Used for thumbnails. */
-export async function renderSmall(stack: BranchLayerStack, limit: number): Promise<Blob> {
-  const { scale, width, height } = fit(stack, limit);
-  const layers = await toJobLayers(stack.layers, scale, layer => layer.nodeId === stack.activeNodeId);
+async function runJob<T>(job: PreviewJob, field: 'blob' | 'detail'): Promise<T> {
   const worker = createWorker();
   try {
-    return await new Promise<Blob>((resolve, reject) => {
+    return await new Promise<T>((resolve, reject) => {
       worker.onerror = () => reject(new Error('Preview worker unavailable.'));
       worker.onmessage = ({ data }) => {
-        if (data.blob) resolve(data.blob);
+        if (data[field]) resolve(data[field]);
         else if (data.error) reject(new Error('Unable to draw this image.'));
       };
-      worker.postMessage({ width, height, zoom: false, type: 'image/webp', layers } satisfies PreviewJob);
+      worker.postMessage(job);
     });
   } finally {
     worker.terminate();
   }
+}
+
+/** One small picture of a branch, away from the interface. Used for thumbnails. */
+export async function renderSmall(stack: BranchLayerStack, limit: number): Promise<Blob> {
+  const { scale, width, height } = fit(stack, limit);
+  const layers = await toJobLayers(stack.layers, scale, layer => layer.nodeId === stack.activeNodeId);
+  return runJob<Blob>({ width, height, zoom: false, type: 'image/webp', layers }, 'blob');
+}
+
+/** Some layers of a document, drawn away from the interface. Null without layers. */
+export async function renderLayers(layers: Layers, documentWidth: number, documentHeight: number, limit: number): Promise<ImageBitmap | null> {
+  if (!layers.length) return null;
+  const { scale, width, height } = fit({ documentWidth, documentHeight }, limit);
+  return runJob<ImageBitmap>({ width, height, zoom: true, layers: await toJobLayers(layers, scale, () => false) }, 'detail');
 }
 
 // A cached frame is also the starting point for the next edit, never an export source.
@@ -125,8 +136,8 @@ export function useLayerPreviews(activeId: () => string | null) {
       }
     }
     async function run() {
-      const pending = await toJobLayers(layers.slice(start), scale, layer =>
-        layer.nodeId === activeNodeId || (!zoom && layer.index >= layers.length - 12));
+      const kept = new Set(layers.slice(zoom ? layers.length : -12).map(layer => layer.nodeId)).add(activeNodeId);
+      const pending = await toJobLayers(layers.slice(start), scale, layer => kept.has(layer.nodeId));
       if (cancelled) return;
       worker = createWorker();
       worker.onerror = fallback;

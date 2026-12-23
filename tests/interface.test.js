@@ -152,6 +152,27 @@ export default {
     ok($('[aria-label=Redo]').disabled, 'a new stroke ends the redo history');
   },
 
+  'masks can be painted in Layer Mask Studio': async () => {
+    const photo = addImage('photo');
+    addImage('edit', { parent: photo, color: '#00f' });
+    await wait(300);
+    $('[title="Layer Mask Studio"]').click();
+    const stage = await until(() => $('[data-tour=mask-studio] canvas'), 'the studio');
+    await wait(600);
+    const box = stage.getBoundingClientRect();
+    const color = (x, y) => [...stage.getContext('2d').getImageData(Math.round(box.width * x), Math.round(box.height * y), 1, 1).data].slice(0, 3);
+    equal(color(0.5, 0.5), [0, 0, 255], 'the layer');
+    const send = (type, x) => stage.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1, clientX: box.left + box.width * x, clientY: box.top + box.height * 0.5 }));
+    stage.setPointerCapture = () => {};
+    send('pointerdown', 0.48);
+    send('pointermove', 0.52);
+    send('pointerup', 0.52);
+    await until(() => node('edit').layerMask, 'the mask');
+    await wait(100);
+    ok(color(0.5, 0.5)[2] < 60, 'the stroke hides the layer');
+    equal(color(0.3, 0.3), [0, 0, 255], 'and only there');
+  },
+
   'two versions can be compared with a sliding edge': async () => {
     const photo = addImage('photo', { color: '#f00' });
     const green = addImage('green', { parent: photo, color: '#0f0' });

@@ -58,32 +58,23 @@ export async function canvasToDataUrl(canvas: HTMLCanvasElement): Promise<string
   return blobToDataUrl(await canvasToBlob(canvas));
 }
 
-export function createSolidMaskCanvas(width: number, height: number, value = 255) {
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(width));
-  canvas.height = Math.max(1, Math.round(height));
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (ctx) {
-    ctx.fillStyle = `rgb(${value}, ${value}, ${value})`;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-  }
-  return canvas;
-}
-
 export async function createMaskCanvas(
   mask: LayerMaskPayload | null | undefined,
   width: number,
   height: number,
 ) {
-  const canvas = createSolidMaskCanvas(width, height, 255);
-  if (!mask?.dataUrl) return canvas;
-
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(width));
+  canvas.height = Math.max(1, Math.round(height));
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return canvas;
 
-  const img = await loadCachedImage(mask.dataUrl);
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  if (mask?.dataUrl) {
+    ctx.drawImage(await loadCachedImage(mask.dataUrl), 0, 0, canvas.width, canvas.height);
+  } else {
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
   return canvas;
 }
 
@@ -102,7 +93,7 @@ function ensureLumToAlphaFilter() {
   document.body.appendChild(svg);
 }
 
-export function createAlphaMaskCanvas(maskCanvas: HTMLCanvasElement) {
+function createAlphaMaskCanvas(maskCanvas: HTMLCanvasElement) {
   ensureLumToAlphaFilter();
 
   const alphaCanvas = document.createElement('canvas');
@@ -119,35 +110,63 @@ export function createAlphaMaskCanvas(maskCanvas: HTMLCanvasElement) {
   return alphaCanvas;
 }
 
-export function updateAlphaMaskRegion(
-  alphaMask: HTMLCanvasElement,
-  sourceCanvas: HTMLCanvasElement,
-  region: { x: number; y: number; w: number; h: number },
-) {
+export interface MaskRegion { x: number; y: number; w: number; h: number }
+
+export function mergeRegions(a: MaskRegion | null, b: MaskRegion): MaskRegion {
+  if (!a) return b;
+  const x = Math.min(a.x, b.x);
+  const y = Math.min(a.y, b.y);
+  return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y };
+}
+
+/**
+ * The alpha of a mask at display size, for editing: an 8K mask is never filtered whole for a stroke.
+ * With a previous result, only `region` (in mask pixels) is drawn again.
+ */
+export function drawDisplayAlpha(
+  mask: HTMLCanvasElement,
+  width: number,
+  height: number,
+  previous: HTMLCanvasElement | null = null,
+  region: MaskRegion | null = null,
+): HTMLCanvasElement {
   ensureLumToAlphaFilter();
+  const isReusable = previous?.width === width && previous.height === height;
+  const canvas = isReusable ? previous : document.createElement('canvas');
+  if (!isReusable) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  // On the CPU like the mask: a stroke then copies its own area, not a whole texture.
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return canvas;
 
-  const x = Math.max(0, Math.floor(region.x));
-  const y = Math.max(0, Math.floor(region.y));
-  const right = Math.min(sourceCanvas.width, Math.ceil(region.x + region.w));
-  const bottom = Math.min(sourceCanvas.height, Math.ceil(region.y + region.h));
-  const w = right - x;
-  const h = bottom - y;
-  if (w <= 0 || h <= 0) return;
+  const scaleX = mask.width / width;
+  const scaleY = mask.height / height;
+  const area = isReusable && region ? region : { x: 0, y: 0, w: mask.width, h: mask.height };
+  const left = Math.max(0, Math.floor(area.x / scaleX) - 1);
+  const top = Math.max(0, Math.floor(area.y / scaleY) - 1);
+  const w = Math.min(width, Math.ceil((area.x + area.w) / scaleX) + 1) - left;
+  const h = Math.min(height, Math.ceil((area.y + area.h) / scaleY) + 1) - top;
+  if (w <= 0 || h <= 0) return canvas;
 
-  const ctx = alphaMask.getContext('2d');
-  if (!ctx) return;
-
-  ctx.clearRect(x, y, w, h);
+  ctx.clearRect(left, top, w, h);
   ctx.filter = `url(#${LUM_TO_ALPHA_ID})`;
-  ctx.drawImage(sourceCanvas, x, y, w, h, x, y, w, h);
+  ctx.drawImage(mask, left * scaleX, top * scaleY, w * scaleX, h * scaleY, left, top, w, h);
   ctx.filter = 'none';
+  return canvas;
+}
+
+/** Decodes and scales a layer away from the interface. */
+export async function loadDisplayBitmap(source: string, width: number, height: number): Promise<ImageBitmap> {
+  return createImageBitmap(await readBlob(source), { resizeWidth: width, resizeHeight: height, resizeQuality: 'high' });
 }
 
 export async function createMaskedLayerCanvas(
   sourceDataUrl: string,
   width: number,
   height: number,
-  mask: LayerMaskPayload | HTMLCanvasElement | null | undefined,
+  mask: LayerMaskPayload | null | undefined,
 ) {
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(width));
@@ -161,13 +180,9 @@ export async function createMaskedLayerCanvas(
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-  const hasMask = mask instanceof HTMLCanvasElement
-    || (mask != null && !!mask.dataUrl);
-  if (!hasMask) return canvas;
+  if (!mask?.dataUrl) return canvas;
 
-  const maskCanvas = mask instanceof HTMLCanvasElement
-    ? mask
-    : await createMaskCanvas(mask, canvas.width, canvas.height);
+  const maskCanvas = await createMaskCanvas(mask, canvas.width, canvas.height);
   const alphaMaskCanvas = createAlphaMaskCanvas(maskCanvas);
 
   ctx.globalCompositeOperation = 'destination-in';
@@ -177,7 +192,7 @@ export async function createMaskedLayerCanvas(
   return canvas;
 }
 
-export async function drawRenderableLayer(
+async function drawRenderableLayer(
   ctx: CanvasRenderingContext2D,
   layer: RenderableLayer,
   options: {
@@ -185,7 +200,6 @@ export async function drawRenderableLayer(
     documentHeight: number;
     targetWidth?: number;
     targetHeight?: number;
-    maskOverride?: LayerMaskPayload | HTMLCanvasElement | null;
   },
 ) {
   const targetWidth = Math.max(1, Math.round(options.targetWidth ?? options.documentWidth));
@@ -193,7 +207,7 @@ export async function drawRenderableLayer(
   const scaleX = targetWidth / options.documentWidth;
   const scaleY = targetHeight / options.documentHeight;
 
-  const mask = options.maskOverride ?? layer.layerMask;
+  const mask = layer.layerMask;
   const source = mask
     ? await createMaskedLayerCanvas(layer.sourceDataUrl, layer.width, layer.height, mask)
     : await loadCachedImage(layer.sourceDataUrl);
@@ -207,16 +221,11 @@ export async function drawRenderableLayer(
   );
 }
 
-export async function renderLayerComposite<TLayer extends RenderableLayer>(
-  layers: TLayer[],
+export async function renderLayerComposite(
+  layers: RenderableLayer[],
   documentWidth: number,
   documentHeight: number,
-  options: {
-    targetWidth?: number;
-    targetHeight?: number;
-    layerMaskOverrides?: Map<string, LayerMaskPayload | HTMLCanvasElement | null>;
-    layerKey?: (layer: TLayer) => string;
-  } = {},
+  options: { targetWidth?: number; targetHeight?: number } = {},
 ) {
   const targetWidth = Math.max(1, Math.round(options.targetWidth ?? documentWidth));
   const targetHeight = Math.max(1, Math.round(options.targetHeight ?? documentHeight));
@@ -231,14 +240,11 @@ export async function renderLayerComposite<TLayer extends RenderableLayer>(
   ctx.clearRect(0, 0, targetWidth, targetHeight);
 
   for (const layer of layers) {
-    const layerKey = options.layerKey?.(layer);
-    const maskOverride = layerKey ? options.layerMaskOverrides?.get(layerKey) : null;
     await drawRenderableLayer(ctx, layer, {
       documentWidth,
       documentHeight,
       targetWidth,
       targetHeight,
-      maskOverride: maskOverride ?? undefined,
     });
   }
 

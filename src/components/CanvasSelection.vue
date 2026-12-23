@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
+import { ref, computed, shallowRef, watch, onMounted, onBeforeUnmount } from 'vue';
 import { Check, ChevronsLeftRight, Plus, Star, X as XIcon } from 'lucide-vue-next';
 
 import { ASPECT_RATIO_VALUES, findClosestRatio } from '../services/geminiService';
@@ -8,7 +8,8 @@ import { fadeInsets, paintFadePreview } from '../services/autoMask';
 import type { LayerMaskPayload } from '../stores/appStore';
 import BitmapCanvas from './BitmapCanvas.vue';
 import { putBlob } from '../services/blobStore';
-import { canvasToBlob, createAlphaMaskCanvas, createMaskCanvas, loadCachedImage, renderLayerComposite, updateAlphaMaskRegion } from '../services/layerRendering';
+import { renderLayers } from '../services/layerPreviews';
+import { canvasToBlob, createMaskCanvas, drawDisplayAlpha, loadDisplayBitmap, mergeRegions, type MaskRegion } from '../services/layerRendering';
 
 const props = withDefaults(defineProps<{
   imageSrc: string;
@@ -134,9 +135,9 @@ const maskCanvas = ref<HTMLCanvasElement | null>(null);
 const alphaMaskCanvas = ref<HTMLCanvasElement | null>(null);
 const hasDirtyMask = ref(false);
 const maskPointerPreview = ref<{ x: number; y: number; inside: boolean } | null>(null);
-const selectedLayerImage = ref<HTMLImageElement | null>(null);
-const staticUnderlayCanvas = ref<HTMLCanvasElement | null>(null);
-const staticOverlayCanvas = ref<HTMLCanvasElement | null>(null);
+const selectedLayerImage = shallowRef<ImageBitmap | null>(null);
+const staticUnderlayCanvas = shallowRef<ImageBitmap | null>(null);
+const staticOverlayCanvas = shallowRef<ImageBitmap | null>(null);
 const selectedLayerRenderCanvas = ref<HTMLCanvasElement | null>(null);
 const currentMaskNodeId = ref<string | null>(null);
 const currentMaskDataUrl = ref<string | null>(null);
@@ -147,7 +148,7 @@ let liveCompositeRenderToken = 0;
 let liveCompositeCacheToken = 0;
 let lastMaskPoint: { x: number; y: number } | null = null;
 let isAlphaMaskDirty = true;
-let alphaMaskDirtyRect: { x: number; y: number; w: number; h: number } | null = null;
+let alphaMaskDirtyRect: MaskRegion | null = null;
 let maskPersistToken = 0;
 const TILE_SIZE = 128;
 type StrokeTiles = Map<number, ImageData>;
@@ -156,21 +157,7 @@ const maskUndoStack: MaskSnapshot[] = [];
 const maskRedoStack: MaskSnapshot[] = [];
 
 function expandDirtyRect(cx: number, cy: number, radius: number) {
-  const rect = {
-    x: cx - radius,
-    y: cy - radius,
-    w: radius * 2,
-    h: radius * 2,
-  };
-  if (!alphaMaskDirtyRect) {
-    alphaMaskDirtyRect = rect;
-  } else {
-    const left = Math.min(alphaMaskDirtyRect.x, rect.x);
-    const top = Math.min(alphaMaskDirtyRect.y, rect.y);
-    const right = Math.max(alphaMaskDirtyRect.x + alphaMaskDirtyRect.w, rect.x + rect.w);
-    const bottom = Math.max(alphaMaskDirtyRect.y + alphaMaskDirtyRect.h, rect.y + rect.h);
-    alphaMaskDirtyRect = { x: left, y: top, w: right - left, h: bottom - top };
-  }
+  alphaMaskDirtyRect = mergeRegions(alphaMaskDirtyRect, { x: cx - radius, y: cy - radius, w: radius * 2, h: radius * 2 });
 }
 
 function parseRatio(r: string) {
@@ -354,22 +341,14 @@ function serializeMaskCanvas(canvas: HTMLCanvasElement): Promise<LayerMaskPayloa
   });
 }
 
-function syncAlphaMaskCanvas() {
-  if (!maskCanvas.value) {
-    alphaMaskCanvas.value = null;
-    isAlphaMaskDirty = false;
-    alphaMaskDirtyRect = null;
-    return;
+function syncAlphaMaskCanvas(width: number, height: number) {
+  const mask = maskCanvas.value;
+  const alpha = alphaMaskCanvas.value;
+  if (!mask) alphaMaskCanvas.value = null;
+  else if (isAlphaMaskDirty || alpha?.width !== width || alpha.height !== height) {
+    // Dirty without a region means that the whole mask was replaced.
+    alphaMaskCanvas.value = drawDisplayAlpha(mask, width, height, alphaMaskDirtyRect && alpha, alphaMaskDirtyRect);
   }
-
-  if (!isAlphaMaskDirty && alphaMaskCanvas.value) return;
-
-  if (alphaMaskCanvas.value && alphaMaskDirtyRect) {
-    updateAlphaMaskRegion(alphaMaskCanvas.value, maskCanvas.value, alphaMaskDirtyRect);
-  } else {
-    alphaMaskCanvas.value = createAlphaMaskCanvas(maskCanvas.value);
-  }
-
   isAlphaMaskDirty = false;
   alphaMaskDirtyRect = null;
 }
@@ -477,28 +456,21 @@ async function rebuildLiveCompositeCaches() {
   const targetHeight = Math.max(1, Math.round(box.h * dpr));
   const cacheToken = ++liveCompositeCacheToken;
 
-  const underlayLayers = layers.slice(0, selectedIndex);
-  const overlayLayers = layers.slice(selectedIndex + 1);
-  const [underlayCanvas, overlayCanvas, layerImage] = await Promise.all([
-    underlayLayers.length > 0
-      ? renderLayerComposite(underlayLayers, documentWidth, documentHeight, {
-          targetWidth,
-          targetHeight,
-        })
-      : Promise.resolve(null),
-    overlayLayers.length > 0
-      ? renderLayerComposite(overlayLayers, documentWidth, documentHeight, {
-          targetWidth,
-          targetHeight,
-        })
-      : Promise.resolve(null),
-    loadCachedImage(layer.sourceDataUrl),
+  const limit = Math.max(targetWidth, targetHeight);
+  const [underlay, overlay, layerImage] = await Promise.all([
+    renderLayers(layers.slice(0, selectedIndex), documentWidth, documentHeight, limit),
+    renderLayers(layers.slice(selectedIndex + 1), documentWidth, documentHeight, limit),
+    loadDisplayBitmap(
+      layer.sourceDataUrl,
+      Math.max(1, Math.round(layer.width * targetWidth / documentWidth)),
+      Math.max(1, Math.round(layer.height * targetHeight / documentHeight)),
+    ),
   ]);
 
   if (cacheToken !== liveCompositeCacheToken) return;
 
-  staticUnderlayCanvas.value = underlayCanvas;
-  staticOverlayCanvas.value = overlayCanvas;
+  staticUnderlayCanvas.value = underlay;
+  staticOverlayCanvas.value = overlay;
   selectedLayerImage.value = layerImage;
 }
 
@@ -645,14 +617,13 @@ async function renderLiveComposite() {
     if (renderToken !== liveCompositeRenderToken) return;
   }
 
-  syncAlphaMaskCanvas();
-
   const drawScaleX = canvas.width / props.liveDocumentWidth;
   const drawScaleY = canvas.height / props.liveDocumentHeight;
   const drawLeft = Math.round(layer.left * drawScaleX);
   const drawTop = Math.round(layer.top * drawScaleY);
   const drawWidth = Math.max(1, Math.round(layer.width * drawScaleX));
   const drawHeight = Math.max(1, Math.round(layer.height * drawScaleY));
+  syncAlphaMaskCanvas(drawWidth, drawHeight);
 
   if (staticUnderlayCanvas.value) {
     ctx.drawImage(staticUnderlayCanvas.value, 0, 0, canvas.width, canvas.height);

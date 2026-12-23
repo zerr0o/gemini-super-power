@@ -1,16 +1,17 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { Eye, EyeOff, Layers, RotateCcw } from 'lucide-vue-next';
 import { useAppStore } from '../stores/appStore';
 import type { BranchLayerStack } from '../services/layerExport';
 import ScaledImage from './ScaledImage.vue';
-import { canvasToDataUrl, createAlphaMaskCanvas, createMaskCanvas, loadCachedImage } from '../services/layerRendering';
+import { canvasToDataUrl, createMaskCanvas, drawDisplayAlpha, loadDisplayBitmap, mergeRegions, type MaskRegion } from '../services/layerRendering';
 
 const props = defineProps<{
   stack: BranchLayerStack | null;
   activeNodeId: string | null;
 }>();
 
+const DISPLAY_MAX_SIDE = 2048;
 const store = useAppStore();
 
 const layerListRef = ref<HTMLDivElement | null>(null);
@@ -24,7 +25,7 @@ const isMaskViewEnabled = ref(false);
 const isPainting = ref(false);
 const hasDirtyMask = ref(false);
 const maskCanvas = ref<HTMLCanvasElement | null>(null);
-const layerImage = ref<HTMLImageElement | null>(null);
+const layerImage = shallowRef<ImageBitmap | null>(null);
 const pointerPreview = ref<{ x: number; y: number; inside: boolean } | null>(null);
 const containerSize = ref({ width: 0, height: 0 });
 const loadError = ref('');
@@ -33,7 +34,7 @@ let resizeObserver: ResizeObserver | null = null;
 let lastBrushPoint: { x: number; y: number } | null = null;
 let renderFrame: number | null = null;
 let cachedAlphaMask: HTMLCanvasElement | null = null;
-let isAlphaMaskStale = true;
+let dirtyRegion: MaskRegion | null = null;
 
 const selectedLayer = computed(() =>
   props.stack?.layers.find(layer => layer.nodeId === selectedLayerNodeId.value) || props.stack?.layers[props.stack.layers.length - 1] || null
@@ -127,11 +128,14 @@ async function loadSelectedLayerAssets() {
   loadError.value = '';
 
   try {
-    layerImage.value = await loadCachedImage(layer.sourceDataUrl);
+    const scale = Math.min(1, DISPLAY_MAX_SIDE / Math.max(layer.width, layer.height));
+    const image = await loadDisplayBitmap(layer.sourceDataUrl, Math.max(1, Math.round(layer.width * scale)), Math.max(1, Math.round(layer.height * scale)));
+    if (layer !== selectedLayer.value) return;
+    layerImage.value = image;
     const nodeMask = selectedNode.value?.layerMask ?? layer.layerMask ?? null;
     maskCanvas.value = await createMaskCanvas(nodeMask, layer.width, layer.height);
-    isAlphaMaskStale = true;
     cachedAlphaMask = null;
+    dirtyRegion = null;
     hasDirtyMask.value = false;
   } catch (error) {
     layerImage.value = null;
@@ -195,9 +199,10 @@ async function renderEditor() {
   if (isMaskViewEnabled.value) {
     ctx.drawImage(maskCanvas.value, metrics.offsetX, metrics.offsetY, metrics.drawWidth, metrics.drawHeight);
   } else {
-    if (isAlphaMaskStale || !cachedAlphaMask) {
-      cachedAlphaMask = createAlphaMaskCanvas(maskCanvas.value);
-      isAlphaMaskStale = false;
+    const { drawWidth, drawHeight } = metrics;
+    if (dirtyRegion || cachedAlphaMask?.width !== drawWidth || cachedAlphaMask.height !== drawHeight) {
+      cachedAlphaMask = drawDisplayAlpha(maskCanvas.value, drawWidth, drawHeight, cachedAlphaMask, dirtyRegion);
+      dirtyRegion = null;
     }
     ctx.drawImage(layerImage.value, metrics.offsetX, metrics.offsetY, metrics.drawWidth, metrics.drawHeight);
     ctx.globalCompositeOperation = 'destination-in';
@@ -265,7 +270,7 @@ function stampBrush(x: number, y: number) {
   ctx.arc(x, y, brushRadius.value, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
-  isAlphaMaskStale = true;
+  dirtyRegion = mergeRegions(dirtyRegion, { x: x - brushRadius.value, y: y - brushRadius.value, w: brushRadius.value * 2, h: brushRadius.value * 2 });
 }
 
 function paintBetweenPoints(from: { x: number; y: number }, to: { x: number; y: number }) {
@@ -354,6 +359,8 @@ async function resetMask() {
   if (!layer) return;
 
   maskCanvas.value = await createMaskCanvas(null, layer.width, layer.height);
+  cachedAlphaMask = null;
+  dirtyRegion = null;
   store.setNodeLayerMask(layer.nodeId, null);
   hasDirtyMask.value = false;
   scheduleRender();
