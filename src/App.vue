@@ -5,6 +5,7 @@ import GenerationView from './views/GenerationView.vue';
 import OnboardingTour from './components/OnboardingTour.vue';
 import HistoryGraph from './components/HistoryGraph.vue';
 import ProjectPicker from './components/ProjectPicker.vue';
+import StoragePanel from './components/StoragePanel.vue';
 import NodeInspector from './components/NodeInspector.vue';
 import LayerMaskWorkspace from './components/LayerMaskWorkspace.vue';
 import { useAppStore } from './stores/appStore';
@@ -368,7 +369,7 @@ onMounted(() => {
          <main v-if="activeTab === 'settings'" class="flex-1 relative bg-[#111] overflow-hidden flex flex-col">
             <div class="flex-1 flex overflow-hidden p-8">
                <template v-if="activeTab === 'settings'">
-                  <div class="w-full h-full flex flex-col gap-6 max-w-2xl mx-auto pt-8">
+                  <div class="w-full h-full overflow-y-auto pr-2 flex flex-col gap-6 max-w-2xl mx-auto pt-8">
                      <h2 class="text-2xl font-semibold mb-4 text-textMain border-b border-border pb-2">Application
                         Settings</h2>
                      <div class="flex flex-col gap-2">
@@ -378,8 +379,7 @@ onMounted(() => {
                            @input="(e) => store.setApiKey((e.target as HTMLInputElement).value)"
                            class="bg-background border border-border focus:border-primary rounded p-3 focus:outline-none transition-colors"
                            placeholder="AIzaSy..." />
-                        <p class="text-xs text-textMuted mt-1">Required to generate and modify images with Nano Banana 2
-                           and Pro models.</p>
+                        <p class="text-xs text-textMuted mt-1">Required to generate and modify images with Google's Nano Banana models.</p>
                         <div class="mt-3 rounded-xl border border-border bg-surface p-4 text-sm text-textMuted flex flex-col gap-3">
                            <div>
                               <p class="text-xs uppercase tracking-[0.2em] text-textMuted font-semibold">How to create a Google AI Studio key</p>
@@ -399,6 +399,8 @@ onMounted(() => {
                            </p>
                         </div>
                      </div>
+
+                     <StoragePanel />
 
                      <div class="flex flex-col gap-2">
                         <label class="text-xs text-textMuted uppercase tracking-wider font-semibold">Application Updates</label>

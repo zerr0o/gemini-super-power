@@ -3,6 +3,7 @@ import { ref, computed } from 'vue';
 import type { AspectRatio, Resolution, ThinkingLevel } from '../services/geminiService';
 import { get, set } from 'idb-keyval';
 import { collectBlobRefs, emptyTrash, storeBlob, trashRefs } from '../services/blobStore';
+import { applyCleanup, type CleanupPlan } from '../services/storageCleanup';
 import { packProject, unpackProject } from '../services/projectFile';
 import { thumbnailOf } from '../services/scaledImages';
 
@@ -426,6 +427,11 @@ export const useAppStore = defineStore('app', () => {
     saveToIdb();
   }
 
+  function cleanStorage(plan: CleanupPlan) {
+    applyCleanup(workspaces.value, plan);
+    saveToIdb();
+  }
+
   async function exportWorkspace(id: string) {
     const ws = workspaces.value.find(w => w.id === id);
     if (!ws) throw new Error('This project no longer exists.');
@@ -564,6 +570,7 @@ export const useAppStore = defineStore('app', () => {
     setActiveWorkspace,
     deleteWorkspace,
     renameWorkspace,
+    cleanStorage,
     exportWorkspace,
     importWorkspace,
     addNode, 

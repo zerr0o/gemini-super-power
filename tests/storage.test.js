@@ -1,4 +1,4 @@
-import { $, $$, addImage, canvasImage, drag, equal, generate, host, mockGoogle, near, ok, picture, pixels, saved, shownImage, snapshot, sourceOf, store, storedBlobs, until, useModel, wait } from './helpers.js';
+import { $, $$, addImage, canvasImage, drag, equal, generate, host, mockGoogle, near, node, ok, picture, pixels, saved, shownImage, snapshot, sourceOf, store, storedBlobs, until, useModel, wait } from './helpers.js';
 
 const zone = { x: 0, y: 0, w: 600, h: 600, originalWidth: 1200, originalHeight: 800 };
 
@@ -114,6 +114,41 @@ export default {
       ok((await storedBlobs()).includes(lost.slice(6)), 'an unknown image is never deleted');
       equal([store().activeWorkspaceId, store().nodes[0].prompt], [kept, 'kept'], 'project');
       await sourceOf(store().nodes[0].blobBase64);
+    },
+  ],
+
+  'copies kept by earlier versions can be freed, without changing an image': [
+    async () => {
+      // What 0.9 stored: a full copy for the zone, and the same full image twice for a plain generation.
+      const photo = addImage('photo', { color: '#f00' });
+      const box = { x: 300, y: 200, w: 400, h: 400, originalWidth: 1200, originalHeight: 800 };
+      const patch = picture(400, 400, '#00f', { detail: true });
+      addImage('zone', { parent: photo, modificationBox: box, geminiResultBase64: patch });
+      const full = picture(1200, 800, '#0f0', { detail: true });
+      addImage('full', { parent: photo, blobBase64: full, geminiResultBase64: full });
+      addImage('orphan', { parent: 'missing', modificationBox: box, geminiResultBase64: picture(400, 400, '#ff0', { detail: true }) });
+      await saved();
+      equal((await storedBlobs()).length, 1 + 2 + 2 + 2, 'images on disk');
+    },
+    async () => {
+      const before = await snapshot();
+      $('[title=Settings]').click();
+      const free = await until(() => $$('main button').find(entry => entry.textContent.trim().startsWith('Free ')), 'the offer');
+      free.click();
+      await saved();
+      const after = await snapshot();
+      const images = ({ nodes }) => nodes.map(([, , prompt, , , blob, gemini]) => [prompt, prompt === 'zone' ? null : blob, gemini]);
+      equal(images(after), images(before), 'every image is the same');
+      equal(node('zone').blobBase64, '', 'the copy of the zone is gone');
+      ok(node('orphan').blobBase64, 'an image that cannot be drawn again keeps its copy');
+      return images(after);
+    },
+    async images => {
+      await until(async () => (await storedBlobs()).length === 5, 'the space to be released');
+      equal((await snapshot()).nodes.map(([, , prompt, , , blob, gemini]) => [prompt, blob, gemini]), images, 'after a restart');
+      store().setActiveNode(node('zone').id);
+      const colors = () => canvasImage()?.src.startsWith('blob:') && pixels(canvasImage(), [[0.4, 0.5], [0.05, 0.05]]).then(values => values.flat().join(), () => '');
+      await until(async () => await colors() === '0,0,255,255,255,0,0,255', 'the zone, still drawn');
     },
   ],
 

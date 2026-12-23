@@ -16,7 +16,11 @@ https://github.com/user-attachments/assets/c03f60c4-fd63-442b-acd6-5c0499243b7d
 - Dedicated Layer Mask Studio workspace
 - Pixel density heatmap overlay
 - Project picker with thumbnails to open, create, rename, and delete projects
-- Workspace/session persistence in IndexedDB
+- Project files: export a whole project to one `.gsproject` file, and import it on another computer
+- Compare an image with the step before it or with the original, with a sliding edge
+- Upscale an image to 2K, 4K, or 8K, and generate images with a transparent background, with Nano Banana 3
+- Prompt history across all projects, with search and favorites
+- Workspace/session persistence in IndexedDB. Images stay on disk until they are needed
 - Electron desktop packaging and auto-update support through GitHub Releases
 
 ## Screenshots
@@ -103,6 +107,7 @@ In the generation sidebar:
 - `X`: switch brush mode between `Hide` and `Reveal`
 - `Z`: toggle `Mask View` / `Live View`
 - `Ctrl+Z`: undo last mask stroke
+- `Ctrl+Y`: redo it
 - `Ctrl+drag`: pan the canvas when zoomed in
 
 There is also a dedicated `Layer Mask Studio` tab for branch-wide mask editing.
@@ -115,13 +120,14 @@ From the active node you can export:
 - Layer package folder
 - PSD with positioned layers
 
+From the project list, a whole project can be exported to a `.gsproject` file and imported back, with its images, masks, prompts, and history. The API key is never part of it.
+
 ## Pixel Density Overlay
 
-The generation view includes a pixel-density panel in the bottom-right corner.
+The title bar has a Pixel Density button that shows a heatmap over the image.
 
-- It is closed by default
-- It can be toggled independently from the main top capsule
-- Opacity is adjustable with a slider
+- It is off by default
+- Its menu has the opacity slider, the visible range, and the legend
 - Density is computed per layer from generated pixel dimensions versus the layer coverage area
 
 ## Workspace Data
@@ -144,8 +150,17 @@ src/
   services/              Gemini, export, rendering, blob store, and utility services
   stores/                Pinia application state
   views/                 Main app views
-  workers/               Web Workers (PSD export)
+  workers/               Web Workers (PSD export, previews, scaling)
+tests/                   Tests, run in the real app
 ```
+
+## Test
+
+```bash
+npm test
+```
+
+The tests open the real app in a hidden window with an empty data folder and a simulated Google. They run before each publication.
 
 ## Build
 

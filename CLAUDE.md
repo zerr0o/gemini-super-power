@@ -12,13 +12,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 npm run dev          # Start Vite dev server + Electron (development mode)
+npm test             # Run tests/*.test.js in a hidden Electron window (npm test -- <filter> for some)
 npm run build        # Type-check (vue-tsc) + Vite build + electron-builder (NSIS installer)
 npm run build:dir    # Same but unpacked output (no installer)
-npm run publish      # Build + publish to GitHub Releases (see Publish section)
+npm run publish      # Test + build + publish to GitHub Releases (see Publish section)
 npm run preview      # Preview production Vite build
 ```
 
-There is no test framework configured. There are no lint or format commands.
+There are no lint or format commands.
+
+### Tests
+
+`tests/run.mjs` serves `src/` with its own Vite server, and `tests/host.cjs` opens it in a hidden Electron window with an empty data folder. Each test runs inside the page, against the real store and interface. Steps of an array run one after the other, with a page restart in between. Requests to Google are blocked: use `mockGoogle()` from `tests/helpers.js`. Add a test for every bug that loses or changes user data.
 
 ## Publish
 
@@ -40,7 +45,7 @@ Electron desktop app for iterative Gemini AI image generation with branching his
 
 | Channel | Direction | Purpose |
 |---------|-----------|---------|
-| `desktop:save-file` | renderer→main | Single file save with dialog (base64/data-url/utf8) |
+| `desktop:download-done` | main→renderer | End of a file export. Exports are downloads (`src/services/fileSaver.ts`), so Chromium streams them to disk |
 | `desktop:save-directory-files` | renderer→main | Multi-file folder export |
 | `app-updater:get-state` | renderer→main | Get auto-update status |
 | `app-updater:check` | renderer→main | Trigger update check |
@@ -59,7 +64,10 @@ Central Pinia store managing:
 Two-tier IndexedDB strategy to keep metadata compact:
 - **Metadata store** (`boldbrush_workspaces`): Workspace JSON with `$blob:uuid` references for large data
 - **Blob store** (`boldbrush-blobs`): Native Blob objects by UUID
-- Base64 strings >50KB are automatically extracted to blob refs on save and resolved on load
+- An image field holds a data URL or a `$blob:` ref. Refs are never resolved on load: read them with `readBlob()` / `readDataUrl()` when their bytes are needed, and never bind one to an `<img>` (use the thumbnail, a preview, or `ScaledImage.vue`)
+- A zone generation stores only its patch: `blobBase64` is empty and the branch draws the image
+- Refs dropped by a save go to a trash list, emptied at the next start. Unknown blobs are never deleted: they may be work to recover
+- Never save a reactive proxy: IndexedDB refuses the whole save (this lost work in 0.9.0)
 
 ### Key Source Layout
 
@@ -73,6 +81,10 @@ Two-tier IndexedDB strategy to keep metadata compact:
 | `src/components/ProjectPicker.vue` | Project dialog: thumbnails, open, create, rename, delete |
 | `src/components/LayerMaskStudio.vue` | Branch-wide mask editing workspace |
 | `src/services/geminiService.ts` | Gemini API calls, dynamic model list, reference size limits before upload |
+| `src/services/projectFile.ts` | `.gsproject` export and import, format version, validation of foreign files |
+| `src/services/storageCleanup.ts` | Finds duplicates and full copies kept by versions before 1.0 |
+| `src/components/TitleMenu.vue` | Title bar tool with a menu (Pixel Density, Compare, Upscale) |
+| `src/components/PromptLibrary.vue` | Prompt history of all projects, with favorites |
 | `src/services/autoMask.ts` | Fade mask for a drawn zone, shared by the on-canvas preview |
 | `src/services/scaledImages.ts` | Small display copies of originals, made in a worker (`ScaledImage.vue`) |
 | `src/services/layerPreviews.ts` | Cached display previews of the branch (never an export source) |
@@ -104,15 +116,18 @@ Strict mode enabled with `noUnusedLocals` and `noUnusedParameters`. Target ES202
 ### Generation Data Flow
 
 1. User draws selection on canvas, picks references, enters prompt
-2. `generateImage()` calls Gemini API → returns base64 image
+2. `generateImage()` calls Gemini API. Image options unknown to the SDK (`task`, `background`) go through `httpOptions.extraBody`, because it drops them silently
 3. New ImageNode created as child of active node (tree branch)
-4. Blobs extracted, workspace JSON + blobs saved to IndexedDB (debounced)
+4. The image is written to IndexedDB at once, the project metadata after a debounce
 5. Export builds layer stack from node lineage, composites with masks, outputs PNG/PSD
 
 **Retry** (`startRetry` in `GenerationView.vue`) reverses steps 1-3: it activates the parent node and restores the zone, references, prompt, model and `settings` stored on the node. Cancel puts the previous draft back.
 
+`buildBranchLayerStack()` describes a branch without reading pixels. The document takes the size of its first image, then of the last `isUpscale` or `isTransparent` node. Zones are scaled from the document they were drawn on, and nothing is drawn below a transparent image.
+
 ### Export Formats
 
+- **Project file** (`.gsproject`): Everything needed to reopen a project, without the API key
 - **Quick PNG**: Single composited image
 - **Layer Package**: Folder of per-layer PNGs + `manifest.json`
 - **PSD**: Multi-layer Photoshop file assembled in Web Worker
@@ -129,6 +144,7 @@ Strict mode enabled with `noUnusedLocals` and `noUnusedParameters`. Target ES202
 - `X`: Toggle brush mode (Hide/Reveal)
 - `Z`: Toggle Mask View / Live View
 - `Ctrl+Z`: Undo last mask stroke
+- `Ctrl+Y` or `Ctrl+Shift+Z`: Redo
 - `Ctrl+drag`: Pan canvas when zoomed
 
 ### Pixel Density Overlay
