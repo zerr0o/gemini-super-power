@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref, computed, toRaw } from 'vue';
+import type { AspectRatio, Resolution, ThinkingLevel } from '../services/geminiService';
 import { get, set } from 'idb-keyval';
 import { isBlobRef, storeBlob, resolveBlob, trackExistingRef, collectBlobRefs, discardBlobRefs, releaseUnusedBlobs } from '../services/blobStore';
 
@@ -43,6 +44,14 @@ export interface LayerMaskPayload {
   updatedAt: number;
 }
 
+/** Choices made for a generation. A null ratio or resolution means Auto. */
+export interface GenerationSettings {
+  aspectRatio: AspectRatio | null;
+  resolution: Resolution | null;
+  thinkingLevel: ThinkingLevel;
+  searchGrounding: boolean;
+}
+
 export interface ImageNode {
   id: string;
   parentId: string | null;
@@ -50,6 +59,7 @@ export interface ImageNode {
   prompt: string;
   model: string;
   createdAt: number;
+  settings?: GenerationSettings | null;
   sourceUri?: string | null;
   modificationBox?: ModificationBox | null;
   referenceSnapshots?: ReferenceImageAsset[];
@@ -178,7 +188,8 @@ export const useAppStore = defineStore('app', () => {
 
     return {
       ...workspace,
-      activeNodeId: workspace.activeNodeId ?? null,
+      // Closed while retrying a first image, the project has no active image. Show the latest one.
+      activeNodeId: workspace.activeNodeId ?? workspace.nodes?.[workspace.nodes.length - 1]?.id ?? null,
       nodes: (workspace.nodes ?? []).map(node => normalizeImageNode(node)),
       referenceImages: rawReferenceImages.map(reference => normalizeReferenceImage(reference)),
     };
@@ -244,6 +255,7 @@ export const useAppStore = defineStore('app', () => {
       prompt: node.prompt,
       model: node.model,
       createdAt: node.createdAt,
+      settings: node.settings ? { ...node.settings } : null,
       sourceUri: node.sourceUri ?? null,
       modificationBox: cloneModificationBox(node.modificationBox),
       referenceSnapshots,
@@ -467,7 +479,7 @@ export const useAppStore = defineStore('app', () => {
     return stored.id;
   }
 
-  function setActiveNode(id: string) {
+  function setActiveNode(id: string | null) {
     if (!activeWorkspace.value) return;
     activeWorkspace.value.activeNodeId = id;
     saveToIdb();

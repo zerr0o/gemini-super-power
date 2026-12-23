@@ -9,7 +9,7 @@ import CanvasSelection, {
   type MaskEditorState,
 } from '../components/CanvasSelection.vue';
 import { useAppStore } from '../stores/appStore';
-import type { ImageDimensions, ImageNode, LayerMaskPayload, ModificationBox, ReferenceImageAsset } from '../stores/appStore';
+import type { GenerationSettings, ImageDimensions, ImageNode, LayerMaskPayload, ModificationBox, ReferenceImageAsset } from '../stores/appStore';
 import { DEFAULT_MODELS, isHighResolution, listImageModels, getThinkingLevels, supportsSearch, findClosestRatio, generateImage, planReferences, compressReference, ASPECT_RATIO_VALUES, getSupportedAspectRatios, getSupportedResolutions } from '../services/geminiService';
 import type { GenerationParams, ReferencePlan, AspectRatio, Resolution, GenerationModel, ThinkingLevel } from '../services/geminiService';
 import { getImageDimensionsFromDataUrl, resolveNodeFinalImageSize } from '../services/imageDimensions';
@@ -94,11 +94,12 @@ const resolution = ref<Resolution>('2K');
 const isAutoResolution = ref(true);
 const FADE_MIN = 5;
 const FADE_MAX = 45;
-const isAutoMaskEnabled = ref(localStorage.getItem('auto_mask_enabled') === 'true');
+// On by default. A new key, so a choice saved while the default was off does not keep it off.
+const isAutoMaskEnabled = ref(localStorage.getItem('auto_mask_on') !== 'false');
 const autoMaskFade = ref(clampIndex(Number(localStorage.getItem('auto_mask_fade')) || 20, FADE_MIN, FADE_MAX));
 const autoMaskRatio = computed(() => isAutoMaskEnabled.value ? autoMaskFade.value / 100 : 0);
 watch([isAutoMaskEnabled, autoMaskFade], ([enabled, fade]) => {
-  localStorage.setItem('auto_mask_enabled', String(enabled));
+  localStorage.setItem('auto_mask_on', String(enabled));
   localStorage.setItem('auto_mask_fade', String(fade));
 });
 const isGenerating = ref(false);
@@ -380,6 +381,7 @@ const canvasView = ref({ zoom: 1, zoomPercent: 100, canPan: false });
 const canvasRef = ref<any>(null);
 const fileInput = ref<HTMLInputElement | null>(null);
 const refFileInput = ref<HTMLInputElement | null>(null);
+const promptInput = ref<HTMLTextAreaElement | null>(null);
 const THUMBNAIL_MAX_SIDE = 256;
 const activeImageFinalSize = ref<ImageDimensions | null>(null);
 const isDensityOverlayEnabled = ref(false);
@@ -888,6 +890,81 @@ async function confirmReductions(plans: ReferencePlan[], target: Resolution): Pr
   });
 }
 
+function currentSettings(): GenerationSettings {
+  return {
+    aspectRatio: isAutoRatio.value ? null : aspectRatio.value,
+    resolution: isAutoResolution.value ? null : resolution.value,
+    thinkingLevel: thinkingLevel.value,
+    searchGrounding: useSearchGrounding.value,
+  };
+}
+
+interface Draft {
+  prompt: string;
+  model: GenerationModel;
+  references: ReferenceImageAsset[];
+  settings?: GenerationSettings | null;
+}
+
+function applyDraft(draft: Draft) {
+  prompt.value = draft.prompt;
+  store.clearReferenceImages();
+  for (const reference of draft.references) store.addReferenceImage(reference);
+  if (models.value.some(entry => entry.id === draft.model)) model.value = draft.model;
+  // Images made before settings were stored keep the current ones.
+  if (!draft.settings) return;
+  const { aspectRatio: ratio, resolution: size } = draft.settings;
+  isAutoRatio.value = !ratio;
+  if (ratio) aspectRatio.value = ratio;
+  isAutoResolution.value = !size;
+  if (size) resolution.value = size;
+  thinkingLevel.value = draft.settings.thinkingLevel;
+  useSearchGrounding.value = draft.settings.searchGrounding;
+}
+
+// Set between Retry and the next generation. Holds what Cancel puts back.
+const retry = ref<{ workspaceId: string | null; nodeId: string; parentId: string | null; draft: Draft } | null>(null);
+const isRetrying = computed(() => !!retry.value && nodesById.value.has(retry.value.nodeId));
+const canRetry = computed(() => !!activeImageNode.value?.prompt.trim() && activeImageNode.value.model !== 'Local');
+watch(() => [store.activeWorkspaceId, store.activeNodeId], ([workspaceId, nodeId]) => {
+  if (retry.value && (retry.value.workspaceId !== workspaceId || retry.value.parentId !== nodeId)) retry.value = null;
+});
+
+function retryReferences(node: ImageNode): ReferenceImageAsset[] {
+  // The implicit reference is the parent itself: it comes back on its own once the parent is active.
+  return (node.referenceSnapshots ?? []).filter(reference => reference.kind !== 'implicit-node' && reference.dataUrl)
+    .map((reference, index) => ({
+      ...reference,
+      sourceNodeId: nodesById.value.has(reference.sourceNodeId ?? '') ? reference.sourceNodeId : node.parentId,
+      // Older images keep their zone on the image only.
+      crop: index === 0 && reference.kind === 'crop' ? reference.crop ?? node.modificationBox : null,
+    }));
+}
+
+// Back to the moment before this image was generated: same parent, zone, references, prompt and settings.
+async function startRetry(event: MouseEvent) {
+  const node = activeImageNode.value;
+  // The second click of a double-click would land on Cancel.
+  if (!node || !canRetry.value || isGenerating.value || event.detail > 1) return;
+  const references = retryReferences(node);
+  const draft = { prompt: prompt.value, model: model.value, references: [...store.referenceImages], settings: currentSettings() };
+  store.setActiveNode(node.parentId);
+  applyDraft({ prompt: node.prompt, model: node.model, references, settings: node.settings });
+  retry.value = { workspaceId: store.activeWorkspaceId, nodeId: node.id, parentId: node.parentId, draft };
+  errorMsg.value = '';
+  await nextTick();
+  promptInput.value?.focus();
+  promptInput.value?.setSelectionRange(node.prompt.length, node.prompt.length);
+}
+
+function cancelRetry(event: MouseEvent) {
+  if (!retry.value || isGenerating.value || event.detail > 1) return;
+  const { nodeId, draft } = retry.value;
+  retry.value = null;
+  store.setActiveNode(nodeId);
+  applyDraft(draft);
+}
+
 async function generateVariations() {
 
   if (canvasRef.value?.hasActiveSelection) {
@@ -943,6 +1020,7 @@ async function generateVariations() {
   const generationCropData = activeCropData.value;
   const generationBaseNodeBlob = generationBaseImage;
   const generationPrompt = prompt.value;
+  const generationSettings = currentSettings();
   const generationMask = generationCropData && autoMaskRatio.value
     ? createFadeMask(generationCropData, generationCropData.originalWidth, generationCropData.originalHeight, autoMaskRatio.value)
     : null;
@@ -996,6 +1074,7 @@ async function generateVariations() {
       prompt: generationPrompt,
       model: generationParams.model,
       createdAt: Date.now(),
+      settings: generationSettings,
       sourceUri: null,
       modificationBox: buildModificationBox(generationCropData),
       layerMask: generationMask,
@@ -1059,8 +1138,16 @@ function triggerUpload() {
   fileInput.value?.click();
 }
 
+// The browser sends no change event when the same file is picked again, so the input must forget it.
+function takeFile(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  return file;
+}
+
 async function onFileSelected(e: Event) {
-  const file = (e.target as HTMLInputElement).files?.[0];
+  const file = takeFile(e);
   if (!file) return;
 
   const sourceUri = getFileSourceUri(file);
@@ -1107,7 +1194,7 @@ function triggerRefUpload() {
 }
 
 function onRefFileSelected(e: Event) {
-  const file = (e.target as HTMLInputElement).files?.[0];
+  const file = takeFile(e);
   if (!file) return;
 
   const reader = new FileReader();
@@ -1596,17 +1683,22 @@ watch(() => store.activeNodeId, () => {
       </div>
 
       <div v-show="activeSidebarTab === 'prompt'" class="flex flex-col gap-2">
-        <label class="text-xs text-textMuted font-medium uppercase tracking-wider">Aspect Ratio</label>
-        <div class="grid grid-cols-5 gap-1">
-          <button
-            @click="isAutoRatio = !isAutoRatio"
-            class="col-span-2 bg-background border border-border rounded py-1 text-xs transition-colors"
-            :class="{ 'border-primary text-[#000] bg-primary font-bold': isAutoRatio }">Auto Snap</button>
+        <div class="flex items-center gap-2">
+          <label class="mr-auto text-xs text-textMuted font-medium uppercase tracking-wider">Aspect Ratio</label>
+          <span v-if="isAutoRatio" data-auto-ratio title="Ratio picked by Auto Snap" class="text-xs tabular-nums text-text-muted">{{ aspectRatio }}</span>
+          <button :aria-pressed="isAutoRatio" @click="isAutoRatio = !isAutoRatio"
+            :title="isAutoRatio ? 'Choose a ratio yourself' : 'Follow the image or the drawn zone'"
+            class="rounded border px-2 py-1 text-xs font-semibold transition-colors"
+            :class="isAutoRatio
+              ? 'border-primary bg-primary text-[#000]'
+              : 'border-border bg-background hover:border-primary/50 hover:text-primary'">Auto Snap</button>
+        </div>
+        <div v-if="!isAutoRatio" class="grid grid-cols-5 gap-1">
           <template v-for="r in supportedAspectRatios" :key="r">
             <button
-              @click="aspectRatio = r; isAutoRatio = false"
+              @click="aspectRatio = r"
               class="bg-background border border-border rounded py-1 text-[10px] transition-colors leading-tight"
-              :class="{ 'border-primary text-primary': aspectRatio === r && !isAutoRatio, 'text-primary/40': aspectRatio === r && isAutoRatio }">{{ r }}</button>
+              :class="{ 'border-primary text-primary': aspectRatio === r }">{{ r }}</button>
           </template>
         </div>
       </div>
@@ -1627,20 +1719,17 @@ watch(() => store.activeNodeId, () => {
         </div>
       </div>
 
-      <div v-show="activeSidebarTab === 'prompt'" class="flex flex-col gap-2.5 rounded-lg border p-2 text-xs transition-colors"
+      <div v-show="activeSidebarTab === 'prompt'" class="flex h-9 shrink-0 items-center gap-2.5 rounded-lg border px-2 text-xs transition-colors"
         :class="isAutoMaskEnabled ? 'border-primary/40 bg-primary/5' : 'border-border'">
-        <label class="flex cursor-pointer items-start gap-2">
-          <input id="auto-mask" v-model="isAutoMaskEnabled" type="checkbox" class="mt-0.5 size-4 shrink-0 accent-primary" />
-          <span>
-            <strong class="block">Auto mask</strong>
-            <span class="text-text-muted">Fades the edges of the drawn zone into the image.</span>
-          </span>
+        <label class="flex cursor-pointer items-center gap-2 font-bold" title="Fades the edges of the drawn zone into the image">
+          <input id="auto-mask" v-model="isAutoMaskEnabled" type="checkbox" class="size-4 shrink-0 accent-primary" />
+          Auto mask
         </label>
-        <div v-if="isAutoMaskEnabled" class="flex items-center gap-2.5 pl-6">
+        <template v-if="isAutoMaskEnabled">
           <input v-model.number="autoMaskFade" type="range" :min="FADE_MIN" :max="FADE_MAX" step="1" aria-label="Fade width"
             class="gv-mask-range min-w-0 flex-1" :style="rangeFillStyle(autoMaskFade, FADE_MIN, FADE_MAX)" />
           <span class="w-8 text-right text-[11px] tabular-nums text-primary">{{ autoMaskFade }}%</span>
-        </div>
+        </template>
       </div>
 
       <div v-show="activeSidebarTab === 'prompt' && thinkingLevels.length" class="flex flex-col gap-2">
@@ -1922,13 +2011,14 @@ watch(() => store.activeNodeId, () => {
         </p>
       </div>
 
-      <div v-show="activeSidebarTab === 'prompt'" class="flex flex-col gap-2 mt-4 flex-1">
+      <div v-show="activeSidebarTab === 'prompt'" class="flex flex-col gap-2 flex-1">
         <label class="text-xs text-textMuted font-medium uppercase tracking-wider">Prompt</label>
         <textarea
+          ref="promptInput"
           data-tour="prompt"
           v-model="prompt"
           :disabled="isGenerating"
-          class="flex-1 bg-background border border-border rounded p-3 text-sm resize-none focus:outline-none focus:border-primary transition-colors disabled:opacity-50"
+          class="min-h-32 flex-1 bg-background border border-border rounded p-3 text-sm resize-none focus:outline-none focus:border-primary transition-colors disabled:opacity-50"
           placeholder="Describe your vision..."></textarea>
       </div>
     </div>
@@ -1948,14 +2038,26 @@ watch(() => store.activeNodeId, () => {
               : 'border-border text-textMuted hover:border-primary/50'">×{{ n }}</button>
         </div>
       </div>
-      <button
-        data-tour="generate"
-        @click="onGenerate"
-        :disabled="isGenerating"
-        class="w-full bg-primary hover:bg-primaryHover text-[#000] font-semibold py-3 flex justify-center items-center gap-2 rounded shadow-[0_0_15px_rgba(250,204,21,0.2)] transition-all disabled:opacity-50 disabled:cursor-not-allowed">
-        <Loader2 v-if="isGenerating" :size="20" class="animate-spin" />
-        {{ generateButtonLabel }}
-      </button>
+      <div class="flex gap-2">
+        <button v-if="isRetrying && !isGenerating" @click="cancelRetry"
+          title="Go back to the image, without retrying"
+          class="flex min-w-0 flex-1 items-center justify-center gap-2 rounded border border-border bg-surface py-3 font-semibold transition-colors hover:border-text-muted hover:bg-surface-hover">
+          <X :size="17" /> Cancel
+        </button>
+        <button v-else-if="canRetry && !isGenerating" @click="startRetry"
+          title="Go back before this generation, with its zone, references and prompt"
+          class="flex min-w-0 flex-1 items-center justify-center gap-2 rounded border border-primary/60 bg-surface py-3 font-semibold text-primary transition-colors hover:bg-primary/10">
+          <RotateCcw :size="17" /> Retry
+        </button>
+        <button
+          data-tour="generate"
+          @click="onGenerate"
+          :disabled="isGenerating"
+          class="min-w-0 flex-1 bg-primary hover:bg-primaryHover text-[#000] font-semibold py-3 flex justify-center items-center gap-2 rounded shadow-[0_0_15px_rgba(250,204,21,0.2)] transition-all disabled:opacity-50 disabled:cursor-not-allowed">
+          <Loader2 v-if="isGenerating" :size="20" class="animate-spin" />
+          {{ generateButtonLabel }}
+        </button>
+      </div>
     </div>
   </aside>
 

@@ -11,7 +11,8 @@ https://github.com/user-attachments/assets/c03f60c4-fd63-442b-acd6-5c0499243b7d
 - Before/after lineage preview with `A`, `Up`, `Down`, and `Space`
 - Layer-based export package and PSD export
 - Live layer mask painting on the generation canvas
-- Auto mask: fades the edges of a drawn zone into the image, as an editable layer mask
+- Retry a generated image: go back to its parent with the same zone, references, prompt, and settings, then edit the prompt
+- Auto mask, on by default: fades the edges of a drawn zone into the image, as an editable layer mask
 - Dedicated Layer Mask Studio workspace
 - Pixel density heatmap overlay
 - Project picker with thumbnails to open, create, rename, and delete projects

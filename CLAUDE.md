@@ -108,6 +108,8 @@ Strict mode enabled with `noUnusedLocals` and `noUnusedParameters`. Target ES202
 4. Blobs extracted, workspace JSON + blobs saved to IndexedDB (debounced)
 5. Export builds layer stack from node lineage, composites with masks, outputs PNG/PSD
 
+**Retry** (`startRetry` in `GenerationView.vue`) reverses steps 1-3: it activates the parent node and restores the zone, references, prompt, model and `settings` stored on the node. Cancel puts the previous draft back.
+
 ### Export Formats
 
 - **Quick PNG**: Single composited image
