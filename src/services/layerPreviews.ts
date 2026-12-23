@@ -60,6 +60,13 @@ export async function renderLayers(layers: Layers, documentWidth: number, docume
   return runJob<ImageBitmap>({ width, height, zoom: true, layers: await toJobLayers(layers, scale, () => false) }, 'detail');
 }
 
+const OPAQUE_PIXEL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC';
+
+/** Where these layers replace what is below them, whatever their own transparency. */
+export function renderCoverage(layers: Layers, documentWidth: number, documentHeight: number, limit: number) {
+  return renderLayers(layers.map(layer => ({ ...layer, sourceDataUrl: OPAQUE_PIXEL })), documentWidth, documentHeight, limit);
+}
+
 // A cached frame is also the starting point for the next edit, never an export source.
 export function useLayerPreviews(activeId: () => string | null) {
   const cache = shallowReactive(new Map<string, { key: string; url: string; blob: Blob; image: HTMLImageElement }>());

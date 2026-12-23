@@ -123,7 +123,9 @@ Strict mode enabled with `noUnusedLocals` and `noUnusedParameters`. Target ES202
 
 **Retry** (`startRetry` in `GenerationView.vue`) reverses steps 1-3: it activates the parent node and restores the zone, references, prompt, model and `settings` stored on the node. Cancel puts the previous draft back.
 
-`buildBranchLayerStack()` describes a branch without reading pixels. The document takes the size of its first image, then of the last `isUpscale` or `isTransparent` node. Zones are scaled from the document they were drawn on, and nothing is drawn below a transparent image.
+`buildBranchLayerStack()` describes a branch without reading pixels. The document takes the size of its first image, then of the last `isUpscale` or `isTransparent` node. Zones are scaled from the document they were drawn on, and nothing is drawn below a transparent image. A layer always replaces what is below it (`src/services/composite.ts`): laying it on top would let the previous version show through its transparent pixels.
+
+Never hand a GPU picture from a worker that stops: `transferToImageBitmap()` on an accelerated canvas goes blank once the worker is gone. `preview.worker.ts` draws on the CPU for this reason.
 
 ### Export Formats
 

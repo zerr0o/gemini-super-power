@@ -8,7 +8,8 @@ import { fadeInsets, paintFadePreview } from '../services/autoMask';
 import type { LayerMaskPayload } from '../stores/appStore';
 import BitmapCanvas from './BitmapCanvas.vue';
 import { putBlob } from '../services/blobStore';
-import { renderLayers } from '../services/layerPreviews';
+import { replaceWith } from '../services/composite';
+import { renderCoverage, renderLayers } from '../services/layerPreviews';
 import { canvasToBlob, createMaskCanvas, drawDisplayAlpha, loadDisplayBitmap, mergeRegions, type MaskRegion } from '../services/layerRendering';
 
 const props = withDefaults(defineProps<{
@@ -17,7 +18,6 @@ const props = withDefaults(defineProps<{
   /** Earlier version shown on the left of a sliding edge. */
   compareSrc?: string | null;
   compareDetail?: ImageBitmap | null;
-  isTransparent?: boolean;
   originalSource: () => Promise<CanvasImageSource>;
   targetRatio: 'auto' | AspectRatio;
   availableRatios: readonly AspectRatio[];
@@ -41,7 +41,6 @@ const props = withDefaults(defineProps<{
 }>(), {
   compareSrc: null,
   compareDetail: null,
-  isTransparent: false,
   previewSrc: null,
   overlaySrc: null,
   overlayOpacity: 0.5,
@@ -138,6 +137,7 @@ const maskPointerPreview = ref<{ x: number; y: number; inside: boolean } | null>
 const selectedLayerImage = shallowRef<ImageBitmap | null>(null);
 const staticUnderlayCanvas = shallowRef<ImageBitmap | null>(null);
 const staticOverlayCanvas = shallowRef<ImageBitmap | null>(null);
+const overlayCoverage = shallowRef<ImageBitmap | null>(null);
 const selectedLayerRenderCanvas = ref<HTMLCanvasElement | null>(null);
 const currentMaskNodeId = ref<string | null>(null);
 const currentMaskDataUrl = ref<string | null>(null);
@@ -356,6 +356,7 @@ function syncAlphaMaskCanvas(width: number, height: number) {
 function clearLiveCompositeCaches() {
   staticUnderlayCanvas.value = null;
   staticOverlayCanvas.value = null;
+  overlayCoverage.value = null;
   selectedLayerImage.value = null;
   selectedLayerRenderCanvas.value = null;
   liveCompositeCacheToken += 1;
@@ -457,9 +458,11 @@ async function rebuildLiveCompositeCaches() {
   const cacheToken = ++liveCompositeCacheToken;
 
   const limit = Math.max(targetWidth, targetHeight);
-  const [underlay, overlay, layerImage] = await Promise.all([
+  const above = layers.slice(selectedIndex + 1);
+  const [underlay, overlay, coverage, layerImage] = await Promise.all([
     renderLayers(layers.slice(0, selectedIndex), documentWidth, documentHeight, limit),
-    renderLayers(layers.slice(selectedIndex + 1), documentWidth, documentHeight, limit),
+    renderLayers(above, documentWidth, documentHeight, limit),
+    renderCoverage(above, documentWidth, documentHeight, limit),
     loadDisplayBitmap(
       layer.sourceDataUrl,
       Math.max(1, Math.round(layer.width * targetWidth / documentWidth)),
@@ -471,6 +474,7 @@ async function rebuildLiveCompositeCaches() {
 
   staticUnderlayCanvas.value = underlay;
   staticOverlayCanvas.value = overlay;
+  overlayCoverage.value = coverage;
   selectedLayerImage.value = layerImage;
 }
 
@@ -685,11 +689,11 @@ async function renderLiveComposite() {
       drawHeight - 1,
     );
   } else {
-    if (selectedLayerRenderCanvas.value) {
-      ctx.drawImage(selectedLayerRenderCanvas.value, drawLeft, drawTop, drawWidth, drawHeight);
+    if (selectedLayerRenderCanvas.value && alphaMaskCanvas.value) {
+      replaceWith(ctx, selectedLayerRenderCanvas.value, alphaMaskCanvas.value, drawLeft, drawTop, drawWidth, drawHeight);
     }
-    if (staticOverlayCanvas.value) {
-      ctx.drawImage(staticOverlayCanvas.value, 0, 0, canvas.width, canvas.height);
+    if (staticOverlayCanvas.value && overlayCoverage.value) {
+      replaceWith(ctx, staticOverlayCanvas.value, overlayCoverage.value, 0, 0, canvas.width, canvas.height);
     }
     if (props.maskBorderVisible) {
       ctx.strokeStyle = 'rgba(250, 204, 21, 0.45)';
@@ -1440,12 +1444,14 @@ defineExpose({
 
     <template v-if="renderBox">
       <div v-if="previewSrc" class="absolute inset-0 z-10 pointer-events-none overflow-hidden">
-        <div class="absolute" :style="stageStyle">
+        <!-- Its own grid, so the current image does not show through a transparent one. -->
+        <div class="checkerboard absolute rounded" :style="stageStyle">
           <img :src="previewSrc" class="w-full h-full object-fill shadow-2xl rounded" draggable="false" />
         </div>
       </div>
 
-      <div class="absolute z-0 rounded" :class="{ checkerboard: isTransparent }" :style="stageStyle">
+      <!-- The grid is always there: an opaque image simply hides it. -->
+      <div class="checkerboard absolute z-0 rounded" :style="stageStyle">
         <canvas
           v-if="shouldRenderLiveComposite"
           ref="liveCompositeCanvasRef"

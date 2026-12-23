@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -48,6 +48,12 @@ if (!childEnv.GH_TOKEN) {
   console.error('Missing GH_TOKEN.');
   console.error('Create C:\\Users\\vhspe\\Documents\\DevTest\\BoldBrushAISuperPower\\.env.publish.local with:');
   console.error('GH_TOKEN=your_github_token');
+  process.exit(1);
+}
+
+// GitHub creates the release tag from what is pushed, not from this folder.
+if (execFileSync('git', ['rev-list', '--count', '@{upstream}..HEAD'], { cwd: projectRoot, encoding: 'utf8' }).trim() !== '0') {
+  console.error('Push your commits before publishing, or the release tag will point to older code.');
   process.exit(1);
 }
 

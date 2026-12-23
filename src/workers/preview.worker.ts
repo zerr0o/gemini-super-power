@@ -1,3 +1,5 @@
+import { replaceWith } from '../services/composite';
+
 // Only display pixels pass through this worker. Crops and exports use the original layers.
 export interface PreviewJob {
   width: number;
@@ -27,7 +29,8 @@ const linear = Float32Array.from({ length: 256 }, (_, i) => {
 async function render({ width, height, base, layers, zoom, type }: PreviewJob) {
   const pending: Promise<void>[] = [];
   const canvas = new OffscreenCanvas(width, height);
-  const ctx = canvas.getContext('2d')!;
+  // On the CPU: a picture held by the graphics card would vanish with this worker, which stops once it is done.
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
   ctx.imageSmoothingQuality = 'high';
   if (base) {
     const image = await createImageBitmap(base);
@@ -49,12 +52,14 @@ async function render({ width, height, base, layers, zoom, type }: PreviewJob) {
         data[i + 3] *= 0.2126 * linear[data[i]] + 0.7152 * linear[data[i + 1]] + 0.0722 * linear[data[i + 2]];
       }
       brush.putImageData(pixels, 0, 0);
+      const coverage = await createImageBitmap(surface);
       brush.globalCompositeOperation = 'source-in';
       brush.drawImage(image, 0, 0, layer.width, layer.height);
-      ctx.drawImage(surface, layer.left, layer.top);
+      replaceWith(ctx, surface, coverage, layer.left, layer.top, layer.width, layer.height);
+      coverage.close();
       surface.width = 0;
     } else {
-      ctx.drawImage(image, layer.left, layer.top, layer.width, layer.height);
+      replaceWith(ctx, image, null, layer.left, layer.top, layer.width, layer.height);
     }
     image.close();
     if (layer.save && !zoom) {

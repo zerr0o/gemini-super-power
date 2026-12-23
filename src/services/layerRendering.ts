@@ -1,5 +1,6 @@
 import type { LayerMaskPayload } from '../stores/appStore';
 import { blobToDataUrl, isBlobRef, readBlob } from './blobStore';
+import { replaceWith } from './composite';
 
 export interface RenderableLayer {
   left: number;
@@ -162,33 +163,30 @@ export async function loadDisplayBitmap(source: string, width: number, height: n
   return createImageBitmap(await readBlob(source), { resizeWidth: width, resizeHeight: height, resizeQuality: 'high' });
 }
 
+/** What a mask reveals, as the alpha of a canvas of the size of its layer. */
+async function createMaskAlpha(mask: LayerMaskPayload, width: number, height: number) {
+  return createAlphaMaskCanvas(await createMaskCanvas(mask, width, height));
+}
+
+/** A layer alone, cut by its mask. */
 export async function createMaskedLayerCanvas(
   sourceDataUrl: string,
   width: number,
   height: number,
   mask: LayerMaskPayload | null | undefined,
 ) {
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(width));
-  canvas.height = Math.max(1, Math.round(height));
+  const canvas = mask?.dataUrl ? await createMaskAlpha(mask, width, height) : document.createElement('canvas');
+  if (!mask?.dataUrl) {
+    canvas.width = Math.max(1, Math.round(width));
+    canvas.height = Math.max(1, Math.round(height));
+  }
   const ctx = canvas.getContext('2d');
   if (!ctx) {
     throw new Error('Canvas context unavailable during mask rendering.');
   }
-
-  const img = await loadCachedImage(sourceDataUrl);
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-  if (!mask?.dataUrl) return canvas;
-
-  const maskCanvas = await createMaskCanvas(mask, canvas.width, canvas.height);
-  const alphaMaskCanvas = createAlphaMaskCanvas(maskCanvas);
-
-  ctx.globalCompositeOperation = 'destination-in';
-  ctx.drawImage(alphaMaskCanvas, 0, 0, canvas.width, canvas.height);
+  if (mask?.dataUrl) ctx.globalCompositeOperation = 'source-in';
+  ctx.drawImage(await loadCachedImage(sourceDataUrl), 0, 0, canvas.width, canvas.height);
   ctx.globalCompositeOperation = 'source-over';
-
   return canvas;
 }
 
@@ -208,12 +206,10 @@ async function drawRenderableLayer(
   const scaleY = targetHeight / options.documentHeight;
 
   const mask = layer.layerMask;
-  const source = mask
-    ? await createMaskedLayerCanvas(layer.sourceDataUrl, layer.width, layer.height, mask)
-    : await loadCachedImage(layer.sourceDataUrl);
-
-  ctx.drawImage(
-    source,
+  replaceWith(
+    ctx,
+    mask ? await createMaskedLayerCanvas(layer.sourceDataUrl, layer.width, layer.height, mask) : await loadCachedImage(layer.sourceDataUrl),
+    mask?.dataUrl ? await createMaskAlpha(mask, layer.width, layer.height) : null,
     Math.round(layer.left * scaleX),
     Math.round(layer.top * scaleY),
     Math.round(layer.width * scaleX),

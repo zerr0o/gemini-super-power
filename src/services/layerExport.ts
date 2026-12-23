@@ -132,6 +132,11 @@ function pixelsOf(canvas: HTMLCanvasElement): ArrayBuffer {
   return ctx.getImageData(0, 0, canvas.width, canvas.height).data.buffer as ArrayBuffer;
 }
 
+const OPACITY_OF_GRAY = Uint8Array.from({ length: 256 }, (_, gray) => {
+  const s = gray / 255;
+  return Math.round(255 * (s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4));
+});
+
 async function rasterizeMask(
   layer: Pick<BranchLayer, 'width' | 'height' | 'layerMask'>,
 ): Promise<{
@@ -152,9 +157,8 @@ async function rasterizeMask(
 
   for (let i = 0; i < grayscale.length; i += 1) {
     const offset = i * 4;
-    const luminance = Math.round((pixels[offset] + pixels[offset + 1] + pixels[offset + 2]) / 3);
-    const sourceAlpha = pixels[offset + 3] / 255;
-    grayscale[i] = Math.round(luminance * sourceAlpha);
+    // The app reads masks as linear light. Photoshop does not, so it gets the resulting opacity.
+    grayscale[i] = OPACITY_OF_GRAY[pixels[offset]] * pixels[offset + 3] / 255;
   }
 
   return {

@@ -353,7 +353,6 @@ const documentSize = computed(() => ({
   width: branchLayerStack.value?.documentWidth ?? 0,
   height: branchLayerStack.value?.documentHeight ?? 0,
 }));
-const isTransparentDocument = computed(() => !!nodesById.value.get(branchLayerStack.value?.layers[0]?.nodeId ?? '')?.isTransparent);
 
 const workAreaSize = computed(() => {
   if (activeCropData.value) {
@@ -927,7 +926,6 @@ async function upscale(size: Resolution) {
   if (isGenerating.value || !store.activeNodeId) return;
   upscaleMenu.value?.close();
   const { activeNodeId: parentId, activeWorkspaceId: workspaceId } = store;
-  const isTransparent = isTransparentDocument.value;
   isGenerating.value = true;
   errorMsg.value = '';
   preparationLabel.value = `Upscaling to ${size}...`;
@@ -935,7 +933,7 @@ async function upscale(size: Resolution) {
     const [plan] = await planReferences([await wholeImage(await currentStack())], UPSCALE_MAX_PIXELS);
     const source = plan.compress ? await compressReference(plan) : await blobToDataUrl(plan.source);
     const result = await readBlob(await upscaleImage(store.apiKey, source, size));
-    await addResult(result, { parentId, prompt: `Upscaled to ${size}`, model: UPSCALE_MODEL, isUpscale: true, isTransparent }, workspaceId);
+    await addResult(result, { parentId, prompt: `Upscaled to ${size}`, model: UPSCALE_MODEL, isUpscale: true }, workspaceId);
   } catch (error) {
     errorMsg.value = error instanceof Error ? error.message : 'Unable to upscale this image.';
   } finally {
@@ -1480,7 +1478,6 @@ watch(() => store.activeNodeId, () => {
             :detail="previews.detail.value"
             :compare-src="compareNode && getSharpestPreview(compareNode)"
             :compare-detail="previews.compareDetail.value"
-            :is-transparent="isTransparentDocument"
             :preview-src="isShowingParentPreview && previewLineageNode && previewLineageNode.id !== activeImageNode?.id ? previewLineageImageSrc : null"
             :overlay-src="!isShowingParentPreview && !isMaskEditorEnabled && isDensityOverlayEnabled ? densityOverlaySrc : null"
             :overlay-opacity="densityOverlayOpacity"

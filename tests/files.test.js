@@ -101,8 +101,9 @@ export default {
     const box = store().nodes[1].modificationBox;
     const middle = [(box.x + box.w / 2) / 1200, (box.y + box.h / 2) / 800];
     near(await pixels(`data:image/png;base64,${await host('readFile', file('.png'))}`, [middle, [0.9, 0.1]]), [[0, 0, 255, 255], [170, 51, 51, 255]], 2, 'PNG pixels');
+    await until(() => button('PNG'), 'the PNG button to come back');
     button('PSD').click();
-    await until(async () => (await host('listFiles')).some(name => name.endsWith('.psd')), 'the PSD');
+    await until(() => button('Saved'), 'the PSD');
     const psd = await bytesOf((await host('listFiles')).find(name => name.endsWith('.psd')));
     const view = new DataView(psd.buffer);
     equal([String.fromCharCode(...psd.slice(0, 4)), view.getUint32(14), view.getUint32(18), view.getInt16(42)], ['8BPS', 800, 1200, 2], 'PSD header: size and layers');

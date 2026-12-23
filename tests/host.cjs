@@ -35,6 +35,15 @@ const commands = {
     const { nodeId } = await cdp.sendCommand('DOM.querySelector', { nodeId: root.nodeId, selector });
     await cdp.sendCommand('DOM.setFileInputFiles', { nodeId, files: [file] });
   },
+  /** Color really displayed at a point of the page. */
+  async colorAt(x, y) {
+    const shot = await win.webContents.capturePage();
+    const [width, height] = win.getContentSize();
+    const pixels = shot.toBitmap();
+    const scale = Math.sqrt(pixels.length / 4 / (width * height));
+    const at = (Math.round(y * scale) * Math.round(width * scale) + Math.round(x * scale)) * 4;
+    return [pixels[at + 2], pixels[at + 1], pixels[at]];
+  },
   screenshot: async name => {
     mkdirSync(path.join(__dirname, 'output'), { recursive: true });
     writeFileSync(path.join(__dirname, 'output', `${name}.png`), (await win.webContents.capturePage()).toPNG());

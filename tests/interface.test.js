@@ -181,7 +181,7 @@ export default {
     const compare = $('[aria-label=Compare]');
     compare.click();
     const slider = await until(() => $('[aria-label="Comparison position"]'), 'the slider');
-    const before = () => $('[data-tour=canvas] .checkerboard img');
+    const before = () => $('[data-tour=canvas] .checkerboard.pointer-events-none img');
     // The picture can be replaced by a sharper one while it is read.
     const color = () => before()?.src.startsWith('blob:') && pixels(before(), [[0.1, 0.1]]).then(([value]) => value.join(), () => '');
     await until(async () => await color() === '0,255,0,255', 'the step before');

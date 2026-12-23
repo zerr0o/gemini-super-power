@@ -116,6 +116,36 @@ export interface PsdWorkerInput {
   documentHeight: number;
 }
 
+/**
+ * Photoshop lays layers on top of each other, while here each one replaces what is below. The two only differ under
+ * a layer with transparent pixels: there, the layers below get a mask that hides what was replaced. Their pixels stay.
+ */
+export function maskReplacedPixels(layers: PsdLayerInput[]) {
+  layers.forEach((upper, index) => {
+    const pixels = new Uint8ClampedArray(upper.rgba);
+    const upperMask = upper.maskGrayscale && new Uint8Array(upper.maskGrayscale);
+    let isOpaque = true;
+    for (let i = 3; i < pixels.length && isOpaque; i += 4) isOpaque = pixels[i] === 255;
+    if (isOpaque) return;
+
+    for (const lower of layers.slice(0, index)) {
+      const mask = lower.maskGrayscale ? new Uint8Array(lower.maskGrayscale) : new Uint8Array(lower.width * lower.height).fill(255);
+      const left = Math.max(upper.left, lower.left);
+      const right = Math.min(upper.left + upper.width, lower.left + lower.width);
+      const bottom = Math.min(upper.top + upper.height, lower.top + lower.height);
+      for (let y = Math.max(upper.top, lower.top); y < bottom; y += 1) {
+        for (let x = left; x < right; x += 1) {
+          const from = (y - upper.top) * upper.width + x - upper.left;
+          const replaced = upperMask ? upperMask[from] / 255 : 1;
+          const covered = replaced * pixels[from * 4 + 3] / 255;
+          if (covered < 1) mask[(y - lower.top) * lower.width + x - lower.left] *= (1 - replaced) / (1 - covered);
+        }
+      }
+      lower.maskGrayscale = mask.buffer;
+    }
+  });
+}
+
 export function assemblePsd(input: PsdWorkerInput): Uint8Array {
   const { layers, compositeRgba, compositeWidth, compositeHeight, documentWidth, documentHeight } = input;
 
