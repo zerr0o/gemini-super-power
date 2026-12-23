@@ -82,7 +82,7 @@ export function addImage(prompt, { parent = null, width = 1200, height = 800, co
 export const node = prompt => store().nodes.find(entry => entry.prompt === prompt);
 export const activePrompt = () => store().nodes.find(entry => entry.id === store().activeNodeId)?.prompt ?? null;
 
-export const button = (text, root = document) => [...root.querySelectorAll('button')].find(entry => entry.textContent.trim() === text);
+export const button = (text, root = document) => [...root.querySelectorAll('button')].find(entry => entry.textContent.trim() === text && entry.checkVisibility());
 export async function fill(element, value) {
   element.value = value;
   element.dispatchEvent(new Event('input', { bubbles: true }));

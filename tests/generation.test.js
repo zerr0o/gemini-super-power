@@ -170,6 +170,72 @@ export default {
     equal([first.parentId, second.parentId, store().nodes.length], [null, null, 2], 'two first images');
   },
 
+  'an image can be enlarged, and the document grows with it': [
+    async () => {
+      const requests = await mockGoogle(request => request.config.imageConfig.task === 'UPSCALE'
+        ? picture(2400, 1600, '#0a0', { detail: true }) : picture(400, 400, '#00f', { detail: true }));
+      await useModel('gemini-nano-banana-3');
+      const photo = addImage('photo');
+      await drag([0.1, 0.1], [0.5, 0.7]);
+      const zone = await generate('blue');
+      await wait(300);
+      const size = text => button(text, $('#upscale-options'));
+      $('[aria-label=Upscale]').click();
+      await wait(80);
+      equal(['2K', '4K', '8K'].map(text => size(text).disabled), [false, false, true], '8K needs a larger image first');
+      size('4K').click();
+      await until(() => store().nodes.length === 3, 'the enlarged image');
+      await wait(400);
+      const [, request] = requests;
+      equal([request.prompt, request.config.imageConfig, request.images.length], [null, { imageSize: '4K', task: 'UPSCALE' }, 1], 'request: one image, no prompt, no ratio');
+      equal(await sizeOf(`data:${request.images[0].mimeType};base64,${request.images[0].data}`), [1200, 800], 'the whole image is sent, with the zone');
+      equal([activePrompt(), store().nodes[2].parentId, buttons()], ['Upscaled to 4K', zone.id, ['Generate Art']], 'result');
+      equal(await sizeOf(await exported()), [2400, 1600], 'the export has the new size');
+      await drag([0.5, 0.5], [0.9, 0.9]);
+      const later = await generate('blue again');
+      equal([later.modificationBox.originalWidth, later.finalImageSize.width], [2400, 2400], 'later zones use the new size');
+      near(await pixels(await exported(), [[later.modificationBox.x / 2400 + 0.1, 0.7], [0.2, 0.2]]), [[0, 0, 255, 255], [0, 170, 0, 255]], 3, 'and land in the right place');
+      store().setActiveNode(zone.id);
+      await wait(300);
+      equal(await sizeOf(await exported()), [1200, 800], 'earlier steps keep theirs');
+      await saved();
+      return photo;
+    },
+    async () => {
+      store().setActiveNode(node('blue again').id);
+      equal(await sizeOf(await exported()), [2400, 1600], 'after a restart');
+    },
+  ],
+
+  'a transparent image stays transparent': async () => {
+    const requests = await mockGoogle(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 400;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#f80';
+      ctx.fillRect(100, 100, 200, 200);
+      return canvas.toDataURL();
+    });
+    equal(button('Transparent'), undefined, 'only offered by a model that supports it');
+    await useModel('gemini-nano-banana-3');
+    addImage('photo', { width: 800, height: 800 });
+    await wait(300);
+    button('Transparent').click();
+    await wait(50);
+    await generate('cut out');
+    await wait(500);
+    equal(requests[0].config.imageConfig.background, 'TRANSPARENT', 'request');
+    const points = [[0.5, 0.5], [0.05, 0.05]];
+    const wanted = [[255, 136, 0, 255], [0, 0, 0, 0]];
+    near(await pixels(await exported(), points), wanted, 2, 'export: the photo below does not show through');
+    near(await pixels(await until(() => shownImage().then(image => image.src.startsWith('blob:') && image), 'the preview'), points), wanted, 2, 'screen');
+    ok($('[data-tour=canvas] .checkerboard'), 'a checkerboard shows the transparency');
+    await drag([0.3, 0.3], [0.7, 0.7]);
+    ok(button('Transparent').disabled, 'not offered for a zone');
+    await generate('zone');
+    equal(requests[1].config.imageConfig.background, undefined, 'and not asked for one');
+  },
+
   'the last model chosen is remembered, even offline': [
     async () => {
       await useModel('gemini-3-pro-image');

@@ -1,4 +1,4 @@
-import { $, $$, activePrompt, addImage, button, canvasImage, drag, equal, fill, host, key, mockGoogle, node, ok, picture, saved, shownImage, store, until, useModel, wait } from './helpers.js';
+import { $, $$, activePrompt, addImage, button, canvasImage, drag, equal, fill, host, key, mockGoogle, node, ok, picture, pixels, saved, shownImage, store, until, useModel, wait } from './helpers.js';
 
 const panel = () => $('section[aria-label="Versions of this image"]');
 const here = () => store().nodes.find(entry => entry.id === $('[aria-current=step]')?.dataset.stepId)?.prompt ?? null;
@@ -98,7 +98,7 @@ export default {
       equal($$('[data-project-id] img').map(image => image.naturalWidth > 0), [true, true, true], 'thumbnails');
       card('Beta').querySelector('[title=Rename]').click();
       await wait(60);
-      await fill(projects().querySelector('input'), 'Beta 2');
+      await fill($('[aria-label="Project name"]'), 'Beta 2');
       await host('press', 'Enter');
       await until(() => card('Beta 2'), 'the new name');
       card('Beta 2').querySelector('[title=Delete]').click();
@@ -133,9 +133,80 @@ export default {
     await stroke(0.4);
     const first = mask();
     await stroke(0.6);
+    const second = mask();
     await key('z', { ctrlKey: true });
     await until(() => mask() === first, 'the undo');
+    await key('y', { ctrlKey: true });
+    await until(() => mask() === second, 'the redo');
+    await key('z', { ctrlKey: true });
+    await until(() => mask() === first, 'the second undo');
+    button('Reset', $('[data-tour=mask-brush]')).click();
+    await until(() => !mask(), 'the reset');
+    await key('z', { ctrlKey: true });
+    await until(() => mask() === first, 'the undo of a reset');
+    await key('Z', { ctrlKey: true, shiftKey: true });
+    await until(() => mask() !== first, 'Ctrl+Shift+Z');
+    await key('z', { ctrlKey: true });
+    await until(() => mask() === first, 'back to the first stroke');
+    await stroke(0.5);
+    ok($('[aria-label=Redo]').disabled, 'a new stroke ends the redo history');
   },
+
+  'two versions can be compared with a sliding edge': async () => {
+    const photo = addImage('photo', { color: '#f00' });
+    const green = addImage('green', { parent: photo, color: '#0f0' });
+    addImage('blue', { parent: green, color: '#00f' });
+    await shownImage();
+    const compare = $('[aria-label=Compare]');
+    compare.click();
+    const slider = await until(() => $('[aria-label="Comparison position"]'), 'the slider');
+    const before = () => $('[data-tour=canvas] .checkerboard img');
+    // The picture can be replaced by a sharper one while it is read.
+    const color = () => before()?.src.startsWith('blob:') && pixels(before(), [[0.1, 0.1]]).then(([value]) => value.join(), () => '');
+    await until(async () => await color() === '0,255,0,255', 'the step before');
+    await fill(slider, 25);
+    equal(before().parentElement.style.clipPath, 'inset(0px 75% 0px 0px)', 'the edge');
+    $('#compare-options input[value=original]').click();
+    await until(async () => await color() === '255,0,0,255', 'the original');
+    slider.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: 500, clientY: 400 }));
+    slider.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, clientX: 700, clientY: 600 }));
+    slider.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: 700, clientY: 600 }));
+    await wait(50);
+    ok(!$('[data-tour=canvas] .cursor-move'), 'sliding does not draw a zone');
+    store().setActiveNode(photo);
+    await wait(100);
+    ok(compare.disabled && !$('[aria-label="Comparison position"]'), 'nothing to compare the original with');
+  },
+
+  'prompts from every project can be found, starred and reused': [
+    async () => {
+      const photo = addImage('photo');
+      addImage('Warm evening light', { parent: photo });
+      await wait(5);
+      addImage('Remove the lamp', { parent: photo });
+      store().createWorkspace('Another');
+      const [open] = $$('[popovertarget=prompt-library]');
+      const items = () => $$('#prompt-library li').map(entry => entry.textContent.trim());
+      open.click();
+      await wait(80);
+      equal(items(), ['Remove the lamp', 'Warm evening light'], 'latest first, without imports');
+      $$('#prompt-library [aria-label="Add to favorites"]')[1].click();
+      await wait(40);
+      equal(items(), ['Warm evening light', 'Remove the lamp'], 'favorites first');
+      await fill($('#prompt-library input'), 'LAMP');
+      equal(items(), ['Remove the lamp'], 'search');
+      $('#prompt-library ul button').click();
+      await wait(60);
+      const field = $('[data-tour=prompt]');
+      equal([field.value, $('#prompt-library').matches(':popover-open')], ['Remove the lamp', false], 'picked');
+      await saved();
+    },
+    async () => {
+      $('[popovertarget=prompt-library]').click();
+      await wait(80);
+      equal($$('#prompt-library li').map(entry => entry.textContent.trim())[0], 'Warm evening light', 'favorites are kept');
+    },
+  ],
 
   'the title bar tools work and stay off the image': async () => {
     await host('resize', 1440, 860);

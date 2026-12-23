@@ -98,7 +98,7 @@ app.whenReady().then(async () => {
         console.log(`  ok    ${file.replace('.test.js', '')}: ${name} (${Date.now() - started} ms)`);
       } catch (error) {
         failed += 1;
-        console.log(`  FAIL  ${file.replace('.test.js', '')}: ${name}\n        ${String(error?.message ?? error).replaceAll('\n', '\n        ')}`);
+        console.log(`  FAIL  ${file.replace('.test.js', '')}: ${name}\n        ${String(error?.stack ?? JSON.stringify(error)).split('\n    at ')[0].replaceAll('\n', '\n        ')}`);
       }
     }
   }

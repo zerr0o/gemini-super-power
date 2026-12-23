@@ -52,6 +52,7 @@ export interface GenerationSettings {
   resolution: Resolution | null;
   thinkingLevel: ThinkingLevel;
   searchGrounding: boolean;
+  isTransparent?: boolean;
 }
 
 export interface ImageNode {

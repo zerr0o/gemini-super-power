@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { ref, nextTick, computed, watch, onMounted, onBeforeUnmount, shallowReactive } from 'vue';
-import { Brush, ChevronDown, Eye, EyeOff, Grid3x3, Type, Search, Loader2, Info, RotateCcw, Undo2, X, Upload, Image as ImageIcon, Star, TriangleAlert } from 'lucide-vue-next';
+import { Brush, ChevronDown, Eye, EyeOff, Grid3x3, Type, Search, Loader2, Info, RotateCcw, Undo2, Redo2, Scaling, SquareSplitHorizontal, X, Upload, Image as ImageIcon, Star, TriangleAlert } from 'lucide-vue-next';
 import BranchPanel, { type BranchStep } from '../components/BranchPanel.vue';
+import PromptLibrary from '../components/PromptLibrary.vue';
 import ScaledImage from '../components/ScaledImage.vue';
+import TitleMenu from '../components/TitleMenu.vue';
 import CanvasSelection, {
   type CropConfirmAction,
   type CropData,
@@ -11,7 +13,7 @@ import CanvasSelection, {
 } from '../components/CanvasSelection.vue';
 import { useAppStore } from '../stores/appStore';
 import type { GenerationSettings, ImageDimensions, ImageNode, LayerMaskPayload, ModificationBox, ReferenceImageAsset } from '../stores/appStore';
-import { DEFAULT_MODELS, isHighResolution, listImageModels, getThinkingLevels, supportsSearch, findClosestRatio, generateImage, planReferences, compressReference, ASPECT_RATIO_VALUES, getSupportedAspectRatios, getSupportedResolutions } from '../services/geminiService';
+import { DEFAULT_MODELS, isHighResolution, listImageModels, getThinkingLevels, supportsSearch, supportsTransparency, upscaleImage, upscaleRefusal, UPSCALE_MAX_PIXELS, UPSCALE_MODEL, UPSCALE_SIZES, findClosestRatio, generateImage, planReferences, compressReference, ASPECT_RATIO_VALUES, getSupportedAspectRatios, getSupportedResolutions } from '../services/geminiService';
 import type { GenerationParams, ReferencePlan, AspectRatio, Resolution, GenerationModel, ThinkingLevel } from '../services/geminiService';
 import { measureImage, resolveNodeFinalImageSize } from '../services/imageDimensions';
 import { buildBranchLayerStack, buildNodeLineage, renderStack, type BranchLayerStack } from '../services/layerExport';
@@ -95,6 +97,7 @@ const isAutoRatio = ref(true);
 const aspectRatio = ref<AspectRatio>('16:9');
 const resolution = ref<Resolution>('2K');
 const isAutoResolution = ref(true);
+const isTransparentBackground = ref(false);
 const FADE_MIN = 5;
 const FADE_MAX = 45;
 // On by default. A new key, so a choice saved while the default was off does not keep it off.
@@ -136,6 +139,7 @@ const isMaskViewEnabled = ref(false);
 const isMaskBorderVisible = ref(false);
 const maskEditorState = ref<MaskEditorState>({
   canUndo: false,
+  canRedo: false,
   hasMask: false,
   isDirty: false,
   targetNodeId: null,
@@ -222,7 +226,7 @@ const previewLineageImageSrc = computed(() => {
   const previewNode = previewLineageNode.value;
   if (!previewNode) return null;
 
-  return previews.cache.get(previewNode.id)?.url || getNodePreviewImage(previewNode);
+  return getSharpestPreview(previewNode);
 });
 // Every image generated below a node, at any depth.
 const subImageCounts = computed(() => {
@@ -336,16 +340,20 @@ const densityOverlaySrc = ref<string | null>(null);
 const densitySummary = ref<Awaited<ReturnType<typeof buildPixelDensitySummary>> | null>(null);
 const densityOverlayOpacity = ref(0.7);
 const isDensityOptionsOpen = ref(false);
-const densityButton = ref<HTMLElement | null>(null);
-const densityOptions = ref<HTMLElement | null>(null);
-// The browser closes a popover on Escape or an outside click, but does not anchor it.
-function placeDensityOptions(event: Event) {
-  isDensityOptionsOpen.value = (event as ToggleEvent).newState === 'open';
-  const anchor = densityButton.value?.getBoundingClientRect();
-  if (!anchor || !densityOptions.value) return;
-  densityOptions.value.style.left = `${anchor.left}px`;
-  densityOptions.value.style.top = `${anchor.bottom + 14}px`;
-}
+
+const COMPARE_CHOICES = [['previous', 'The step before'], ['original', 'The original image']] as const;
+const isCompareEnabled = ref(false);
+const compareWith = ref<typeof COMPARE_CHOICES[number][0]>('previous');
+const compareNode = computed(() => {
+  const path = activeLineageNodes.value;
+  if (!isCompareEnabled.value || isMaskEditorEnabled.value || path.length < 2) return null;
+  return compareWith.value === 'original' ? path[0] : path[path.length - 2];
+});
+const documentSize = computed(() => ({
+  width: branchLayerStack.value?.documentWidth ?? 0,
+  height: branchLayerStack.value?.documentHeight ?? 0,
+}));
+const isTransparentDocument = computed(() => !!nodesById.value.get(branchLayerStack.value?.layers[0]?.nodeId ?? '')?.isTransparent);
 
 const workAreaSize = computed(() => {
   if (activeCropData.value) {
@@ -472,11 +480,19 @@ function undoMaskStroke() {
   canvasRef.value?.undoMaskStroke?.();
 }
 
+function redoMaskStroke() {
+  canvasRef.value?.redoMaskStroke?.();
+}
+
 function resetSelectedMask() {
   canvasRef.value?.resetMaskStroke?.();
 }
 
 defineExpose({ setSidebarTab, canvasSrc, branchLayerStack })
+
+function getSharpestPreview(node: ImageNode) {
+  return previews.cache.get(node.id)?.url || getNodePreviewImage(node);
+}
 
 function getNodePreviewImage(node: ImageNode) {
   return node.finalResultThumbnailBase64 || previews.cache.get(node.id)?.url || '';
@@ -664,6 +680,21 @@ watch([branchLayerStack, detailSize, isMaskEditorEnabled], ([stack, limit, editi
   onCleanup(() => { clearTimeout(timer); stop?.(); });
 });
 
+// The other side of the comparison needs its own preview, and its own detail when zoomed.
+watch([compareNode, detailSize, activeLineageMaskVersion], async ([node, limit], _, onCleanup) => {
+  previews.clearDetail(previews.compareDetail);
+  if (!node) return;
+  let stale = false;
+  const stops: ((() => void) | undefined)[] = [];
+  onCleanup(() => { stale = true; for (const stop of stops) stop?.(); });
+  const stack = await buildBranchLayerStack(store.nodes, node.id, workspaceName.value);
+  if (stale) return;
+  stops.push(previews.render(stack));
+  if (limit > 2048 && Math.max(stack.documentWidth, stack.documentHeight) > 2048) {
+    stops.push(previews.render(stack, limit, previews.compareDetail));
+  }
+});
+
 watch(previewedNodeId, async (id, _, onCleanup) => {
   if (!id) return;
   let stale = false;
@@ -792,6 +823,7 @@ function currentSettings(): GenerationSettings {
     resolution: isAutoResolution.value ? null : resolution.value,
     thinkingLevel: thinkingLevel.value,
     searchGrounding: useSearchGrounding.value,
+    isTransparent: isTransparentBackground.value,
   };
 }
 
@@ -816,12 +848,13 @@ function applyDraft(draft: Draft) {
   if (size) resolution.value = size;
   thinkingLevel.value = draft.settings.thinkingLevel;
   useSearchGrounding.value = draft.settings.searchGrounding;
+  isTransparentBackground.value = !!draft.settings.isTransparent;
 }
 
 // Set between Retry and the next generation. Holds what Cancel puts back.
 const retry = ref<{ workspaceId: string | null; nodeId: string; parentId: string | null; draft: Draft } | null>(null);
 const isRetrying = computed(() => !!retry.value && nodesById.value.has(retry.value.nodeId));
-const canRetry = computed(() => !!activeImageNode.value?.prompt.trim() && activeImageNode.value.model !== 'Local');
+const canRetry = computed(() => !!activeImageNode.value?.prompt.trim() && activeImageNode.value.model !== 'Local' && !activeImageNode.value.isUpscale);
 watch(() => [store.activeWorkspaceId, store.activeNodeId], ([workspaceId, nodeId]) => {
   if (retry.value && (retry.value.workspaceId !== workspaceId || retry.value.parentId !== nodeId)) retry.value = null;
 });
@@ -853,12 +886,62 @@ async function startRetry(event: MouseEvent) {
   promptInput.value?.setSelectionRange(node.prompt.length, node.prompt.length);
 }
 
+// Typed like a user would, so Ctrl+Z brings back the text it replaces.
+function insertPrompt(text: string) {
+  promptInput.value?.focus();
+  promptInput.value?.select();
+  if (!document.execCommand('insertText', false, text)) prompt.value = text;
+}
+
 function cancelRetry(event: MouseEvent) {
   if (!retry.value || isGenerating.value || event.detail > 1) return;
   const { nodeId, draft } = retry.value;
   retry.value = null;
   store.setActiveNode(nodeId);
   applyDraft(draft);
+}
+
+/** Stores an image from Google and adds it to the project it was asked from, with its thumbnail. */
+async function addResult(result: Blob, fields: Partial<ImageNode> & Pick<ImageNode, 'parentId' | 'prompt' | 'model'>, workspaceId: string | null) {
+  const generatedImageSize = await measureImage(result);
+  const source = await putBlob(result);
+  const node: ImageNode = {
+    ...fields,
+    id: crypto.randomUUID(),
+    createdAt: Date.now(),
+    // A zone is not flattened into a full copy of the document: the branch draws it.
+    blobBase64: fields.modificationBox ? '' : source,
+    geminiResultBase64: source,
+    generatedImageSize,
+    finalImageSize: fields.finalImageSize ?? generatedImageSize,
+  };
+  const others = store.workspaces.find(workspace => workspace.id === workspaceId)?.nodes ?? [];
+  node.finalResultThumbnailBase64 = await buildBranchLayerStack([...others, node], node.id)
+    .then(async branch => blobToDataUrl(await renderSmall(branch, THUMBNAIL_MAX_SIDE)))
+    .catch(() => thumbnailOf(result));
+  return store.addNode(node, workspaceId || undefined);
+}
+
+const upscaleMenu = ref<InstanceType<typeof TitleMenu> | null>(null);
+async function upscale(size: Resolution) {
+  if (isGenerating.value || !store.activeNodeId) return;
+  upscaleMenu.value?.close();
+  const { activeNodeId: parentId, activeWorkspaceId: workspaceId } = store;
+  const isTransparent = isTransparentDocument.value;
+  isGenerating.value = true;
+  errorMsg.value = '';
+  preparationLabel.value = `Upscaling to ${size}...`;
+  try {
+    const [plan] = await planReferences([await wholeImage(await currentStack())], UPSCALE_MAX_PIXELS);
+    const source = plan.compress ? await compressReference(plan) : await blobToDataUrl(plan.source);
+    const result = await readBlob(await upscaleImage(store.apiKey, source, size));
+    await addResult(result, { parentId, prompt: `Upscaled to ${size}`, model: UPSCALE_MODEL, isUpscale: true, isTransparent }, workspaceId);
+  } catch (error) {
+    errorMsg.value = error instanceof Error ? error.message : 'Unable to upscale this image.';
+  } finally {
+    isGenerating.value = false;
+    preparationLabel.value = '';
+  }
 }
 
 /** The whole active image, as it is displayed. */
@@ -911,6 +994,8 @@ async function generateVariations() {
     resolution: effectiveResolution,
     useSearchGrounding: useSearchGrounding.value,
     thinkingLevel: thinkingLevels.value.length ? thinkingLevel.value : undefined,
+    // A zone is blended into the image: a transparent background only makes sense for a whole one.
+    isTransparent: isTransparentBackground.value && supportsTransparency(model.value) && !activeCropData.value,
   };
 
   const generationWorkspaceId = store.activeWorkspaceId;
@@ -950,31 +1035,17 @@ async function generateVariations() {
     }
 
     const result = await readBlob(await generateImage(generationParams));
-    const generatedImageSize = await measureImage(result);
-    const source = await putBlob(result);
-    const node: ImageNode = {
-      id: crypto.randomUUID(),
+    return addResult(result, {
       parentId: generationParentId,
-      // A zone is not flattened into a full copy of the document: the branch draws it.
-      blobBase64: generationCropData ? '' : source,
       prompt: generationPrompt,
       model: generationParams.model,
-      createdAt: Date.now(),
       settings: generationSettings,
-      sourceUri: null,
       modificationBox: buildModificationBox(generationCropData),
       layerMask: generationMask,
       referenceSnapshots: generationReferences,
-      geminiResultBase64: source,
-      generatedImageSize,
-      finalImageSize: generationCropData && stack ? { width: stack.documentWidth, height: stack.documentHeight } : generatedImageSize,
-    };
-    const siblings = store.workspaces.find(workspace => workspace.id === generationWorkspaceId)?.nodes ?? [];
-    node.finalResultThumbnailBase64 = await buildBranchLayerStack([...siblings, node], node.id)
-      .then(async branch => blobToDataUrl(await renderSmall(branch, THUMBNAIL_MAX_SIDE)))
-      .catch(() => thumbnailOf(result));
-
-    return store.addNode(node, generationWorkspaceId || undefined);
+      isTransparent: generationParams.isTransparent,
+      finalImageSize: generationCropData && stack ? { width: stack.documentWidth, height: stack.documentHeight } : null,
+    }, generationWorkspaceId);
   };
 
   try {
@@ -1102,14 +1173,15 @@ function handleGlobalKeyDown(e: KeyboardEvent) {
   const isArrowDown = e.key === 'ArrowDown';
   const isArrowLeft = e.key === 'ArrowLeft';
   const isArrowRight = e.key === 'ArrowRight';
-  const isUndo = (e.ctrlKey || e.metaKey) && !e.shiftKey && key === 'z';
+  const isCommand = e.ctrlKey || e.metaKey;
+  const isUndo = isCommand && !e.shiftKey && key === 'z';
+  const isRedo = isCommand && (key === 'y' || (e.shiftKey && key === 'z'));
   const isBrushModeToggle = key === 'x';
 
-  if (isUndo && isMaskEditorEnabled.value && !isTypingTarget(e.target)) {
-    if (maskEditorState.value.canUndo) {
-      e.preventDefault();
-      undoMaskStroke();
-    }
+  if ((isUndo || isRedo) && isMaskEditorEnabled.value && !isTypingTarget(e.target)) {
+    e.preventDefault();
+    if (isUndo) undoMaskStroke();
+    else redoMaskStroke();
     return;
   }
 
@@ -1296,6 +1368,7 @@ watch(() => store.activeNodeId, () => {
   canvasView.value = { zoom: 1, zoomPercent: 100, canPan: false };
   maskEditorState.value = {
     canUndo: false,
+    canRedo: false,
     hasMask: false,
     isDirty: false,
     targetNodeId: null,
@@ -1329,7 +1402,7 @@ watch(() => store.activeNodeId, () => {
       </button>
       <div class="w-px h-4 bg-border"></div>
       <span
-        class="hidden text-[11px] transition-colors xl:inline"
+        class="hidden text-[11px] transition-colors 2xl:inline"
         :class="canvasView.canPan ? 'text-textMuted opacity-100' : 'text-textMuted opacity-40'">
         Ctrl+drag to pan
       </span>
@@ -1343,22 +1416,9 @@ watch(() => store.activeNodeId, () => {
         <Search :size="12" /> <span class="hidden lg:inline">Search Grounding</span>
         <Info :size="10" class="opacity-50 inline-block" />
       </button>
-      <div class="flex items-center gap-1">
-        <button ref="densityButton" class="flex items-center gap-1 text-xs transition-colors hover:text-primary disabled:pointer-events-none disabled:opacity-40"
-          :class="{ 'text-primary': isDensityOverlayEnabled }"
-          aria-label="Pixel Density" :aria-pressed="isDensityOverlayEnabled" :disabled="!activeImageNode || isMaskEditorEnabled"
-          title="Show the generated size divided by the covered layer area"
-          @click="isDensityOverlayEnabled = !isDensityOverlayEnabled">
-          <Grid3x3 :size="12" /> <span class="hidden xl:inline">Pixel Density</span>
-        </button>
-        <button popovertarget="density-options" aria-label="Pixel Density options" title="Pixel Density options"
-          class="rounded p-0.5 text-text-muted transition-colors hover:text-primary disabled:pointer-events-none disabled:opacity-40"
-          :disabled="!activeImageNode || isMaskEditorEnabled">
-          <ChevronDown :size="13" />
-        </button>
-      </div>
-      <div id="density-options" ref="densityOptions" popover @beforetoggle="placeDensityOptions"
-        class="inset-auto w-60 rounded-xl border border-border bg-surface p-3 text-xs text-text-main shadow-xl">
+      <TitleMenu id="density-options" label="Pixel Density" :icon="Grid3x3" is-toggle :pressed="isDensityOverlayEnabled"
+        title="Show the generated size divided by the covered layer area" :disabled="!activeImageNode || isMaskEditorEnabled"
+        @press="isDensityOverlayEnabled = !isDensityOverlayEnabled" @open="open => isDensityOptionsOpen = open">
         <div class="flex flex-col gap-3">
           <label class="flex flex-col gap-2">
             <span class="flex justify-between">Overlay opacity <span class="tabular-nums text-text-muted">{{ formatOpacity(densityOverlayOpacity) }}</span></span>
@@ -1378,7 +1438,33 @@ watch(() => store.activeNodeId, () => {
             </div>
           </div>
         </div>
-      </div>
+      </TitleMenu>
+      <TitleMenu id="compare-options" label="Compare" :icon="SquareSplitHorizontal" is-toggle :pressed="isCompareEnabled"
+        title="Slide between this image and an earlier one" :disabled="activeLineageNodes.length < 2 || isMaskEditorEnabled"
+        @press="isCompareEnabled = !isCompareEnabled">
+        <fieldset class="flex flex-col gap-2">
+          <legend class="mb-2 font-semibold">Compare with</legend>
+          <label v-for="[value, label] in COMPARE_CHOICES" :key="value" class="flex cursor-pointer items-center gap-2">
+            <input v-model="compareWith" type="radio" name="compare-with" :value="value" class="accent-primary" /> {{ label }}
+          </label>
+        </fieldset>
+      </TitleMenu>
+      <TitleMenu id="upscale-options" ref="upscaleMenu" label="Upscale" :icon="Scaling"
+        title="Enlarge this image with Nano Banana 3" :disabled="!branchLayerStack || isGenerating || isMaskEditorEnabled">
+        <div v-if="branchLayerStack" class="flex flex-col gap-3">
+          <p class="flex justify-between font-semibold">Enlarge to
+            <span class="font-normal tabular-nums text-text-muted">now {{ branchLayerStack.documentWidth }} × {{ branchLayerStack.documentHeight }}</span>
+          </p>
+          <div class="grid grid-cols-3 gap-1.5">
+            <button v-for="size in UPSCALE_SIZES" :key="size" :disabled="!!upscaleRefusal(documentSize, size)" :title="upscaleRefusal(documentSize, size)"
+              class="rounded-lg border border-primary/60 py-2 font-bold text-primary transition-colors hover:bg-primary hover:text-[#000] disabled:pointer-events-none disabled:border-border disabled:text-text-muted/50"
+              @click="upscale(size)">{{ size }}</button>
+          </div>
+          <p class="leading-relaxed text-text-muted">
+            Nano Banana 3 keeps the composition and adds detail. Google bills one image, at the size it returns.
+          </p>
+        </div>
+      </TitleMenu>
     </div>
   </Teleport>
 
@@ -1392,6 +1478,9 @@ watch(() => store.activeNodeId, () => {
             :imageSrc="canvasSrc"
             :original-source="cropSource"
             :detail="previews.detail.value"
+            :compare-src="compareNode && getSharpestPreview(compareNode)"
+            :compare-detail="previews.compareDetail.value"
+            :is-transparent="isTransparentDocument"
             :preview-src="isShowingParentPreview && previewLineageNode && previewLineageNode.id !== activeImageNode?.id ? previewLineageImageSrc : null"
             :overlay-src="!isShowingParentPreview && !isMaskEditorEnabled && isDensityOverlayEnabled ? densityOverlaySrc : null"
             :overlay-opacity="densityOverlayOpacity"
@@ -1508,7 +1597,16 @@ watch(() => store.activeNodeId, () => {
       </div>
 
       <div v-show="activeSidebarTab === 'prompt'" class="flex flex-col gap-2">
-        <label class="text-xs text-textMuted font-medium uppercase tracking-wider">Resolution</label>
+        <div class="flex items-center justify-between">
+          <label class="text-xs text-textMuted font-medium uppercase tracking-wider">Resolution</label>
+          <button v-if="supportsTransparency(model)" :aria-pressed="isTransparentBackground" :disabled="!!activeCropData || hasSelectionZone"
+            :title="activeCropData || hasSelectionZone ? 'Not available for a zone' : 'Generate the subject without a background'"
+            class="rounded border px-2 py-1 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-40"
+            :class="isTransparentBackground
+              ? 'border-primary bg-primary text-[#000]'
+              : 'border-border bg-background hover:border-primary/50 hover:text-primary'"
+            @click="isTransparentBackground = !isTransparentBackground">Transparent</button>
+        </div>
         <div class="grid grid-cols-5 gap-1">
           <button
             @click="isAutoResolution = true"
@@ -1772,17 +1870,18 @@ watch(() => store.activeNodeId, () => {
             <span class="rounded border border-current/30 px-1 py-0.5 text-[9px] leading-none">Z</span>
           </button>
 
-          <button
-            class="px-2 py-2 rounded-xl border text-xs transition-colors flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
-            :class="maskEditorState.canUndo
-              ? 'border-border text-textMuted hover:border-primary hover:text-primary'
-              : 'border-border text-textMuted/60'"
-            :disabled="!isMaskEditorEnabled || !maskEditorState.canUndo"
-            title="Undo the last stroke (Ctrl+Z)"
-            @click="undoMaskStroke">
-            <Undo2 :size="13" />
-            Undo
-          </button>
+          <div class="grid grid-cols-2 gap-1">
+            <button aria-label="Undo" title="Undo the last stroke (Ctrl+Z)" :disabled="!isMaskEditorEnabled || !maskEditorState.canUndo"
+              class="flex items-center justify-center rounded-xl border border-border text-text-muted transition-colors hover:border-primary hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
+              @click="undoMaskStroke">
+              <Undo2 :size="14" />
+            </button>
+            <button aria-label="Redo" title="Redo the last stroke (Ctrl+Y)" :disabled="!isMaskEditorEnabled || !maskEditorState.canRedo"
+              class="flex items-center justify-center rounded-xl border border-border text-text-muted transition-colors hover:border-primary hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
+              @click="redoMaskStroke">
+              <Redo2 :size="14" />
+            </button>
+          </div>
 
           <button
             class="px-2 py-2 rounded-xl border text-xs transition-colors flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
@@ -1810,12 +1909,15 @@ watch(() => store.activeNodeId, () => {
         </label>
 
         <p class="text-[11px] text-textMuted/70 leading-snug -mt-1">
-          Brush directly on the generation canvas. Ctrl+Z undoes a stroke, Ctrl+drag pans when zoomed.
+          Brush directly on the generation canvas. Ctrl+Z undoes a stroke, Ctrl+Y redoes it, Ctrl+drag pans when zoomed.
         </p>
       </div>
 
       <div v-show="activeSidebarTab === 'prompt'" class="flex flex-col gap-2 flex-1">
-        <label class="text-xs text-textMuted font-medium uppercase tracking-wider">Prompt</label>
+        <div class="flex items-center justify-between">
+          <label class="text-xs text-textMuted font-medium uppercase tracking-wider">Prompt</label>
+          <PromptLibrary @pick="insertPrompt" />
+        </div>
         <textarea
           ref="promptInput"
           data-tour="prompt"

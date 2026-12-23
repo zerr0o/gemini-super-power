@@ -1,4 +1,4 @@
-import { GoogleGenAI, ThinkingLevel as GeminiThinkingLevel } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel as GeminiThinkingLevel, type GenerateContentConfig } from '@google/genai';
 import { blobToDataUrl, readBlob } from './blobStore';
 import { measureImage } from './imageDimensions';
 
@@ -76,6 +76,10 @@ export function getThinkingLevels(model: GenerationModel): ThinkingLevel[] {
   return model.startsWith('gemini-3.1-flash') ? ['Minimal', 'High'] : [];
 }
 
+export function supportsTransparency(model: GenerationModel) {
+  return model.startsWith('gemini-nano-banana-3');
+}
+
 export function supportsSearch(model: GenerationModel) {
   return !model.startsWith('gemini-2.') && !model.includes('flash-lite-image');
 }
@@ -95,6 +99,7 @@ export interface GenerationParams {
   referenceImages?: string[]; // base64 arrays
   useSearchGrounding?: boolean;
   thinkingLevel?: ThinkingLevel;
+  isTransparent?: boolean;
 }
 
 // Google's image guide limits inline requests to 20 MB, and a cropped 8K photo is a PNG of about 90 MB.
@@ -164,43 +169,41 @@ export async function compressReference({ source, to, maxChars }: ReferencePlan)
   }
 }
 
-export async function generateImage(params: GenerationParams): Promise<string> {
-  if (!params.apiKey) {
-    throw new Error("API Key is missing. Please configure it in Settings.");
-  }
-  const timeout = isHighResolution(params.resolution) ? 600_000 : 300_000;
-  const ai = new GoogleGenAI({ apiKey: params.apiKey.trim(), httpOptions: { apiVersion: 'v1beta', timeout } });
-  
-  const tools = params.useSearchGrounding && supportsSearch(params.model) ? [{ googleSearch: {} }] : undefined;
-  
-  const images = (params.referenceImages ?? []).map(source => {
-    const prefix = /^data:(image\/[\w.+-]+);base64,/i.exec(source);
-    return { mimeType: prefix?.[1] || 'image/png', data: source.slice(prefix?.[0].length || 0) };
-  });
-  const contents = [{ text: params.prompt }, ...images.map(inlineData => ({ inlineData }))];
+type ImagePart = { text: string } | { inlineData: { mimeType: string; data: string } };
+
+function toImagePart(source: string): ImagePart {
+  const prefix = /^data:(image\/[\w.+-]+);base64,/i.exec(source);
+  return { inlineData: { mimeType: prefix?.[1] || 'image/png', data: source.slice(prefix?.[0].length || 0) } };
+}
+
+interface ImageRequest {
+  apiKey: string;
+  model: GenerationModel;
+  resolution: Resolution;
+  parts: ImagePart[];
+  config?: GenerateContentConfig;
+  /** Image options the SDK does not know yet, and would silently drop. */
+  imageOptions?: Record<string, string>;
+}
+
+/** Sends one billable request, never repeated on its own, and returns the image as a data URL. */
+async function requestImage({ apiKey, model, resolution, parts, config, imageOptions }: ImageRequest): Promise<string> {
+  if (!apiKey) throw new Error('API Key is missing. Please configure it in Settings.');
+  const timeout = isHighResolution(resolution) ? 600_000 : 300_000;
+  const extraBody = imageOptions && { generationConfig: { imageConfig: imageOptions } };
+  const ai = new GoogleGenAI({ apiKey: apiKey.trim(), httpOptions: { apiVersion: 'v1beta', timeout, extraBody } });
 
   const started = performance.now();
   const response = await ai.models.generateContent({
-    model: params.model,
-    contents,
-    config: {
-      responseModalities: ['IMAGE'],
-      imageConfig: {
-        aspectRatio: params.aspectRatio,
-        imageSize: params.model.startsWith('gemini-2.') ? undefined : params.resolution,
-      },
-      thinkingConfig: params.thinkingLevel && getThinkingLevels(params.model).includes(params.thinkingLevel) ? {
-        thinkingLevel: SDK_THINKING_LEVELS[params.thinkingLevel],
-        includeThoughts: false
-      } : undefined,
-      tools,
-    }
+    model,
+    contents: parts,
+    config: { responseModalities: ['IMAGE'], ...config },
   }).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
     const advice = 'Try again later or choose a lower resolution.';
     if ((error as { status?: number })?.status === 504 || /DEADLINE_EXCEEDED|deadline expired/i.test(message)) {
       const seconds = Math.round((performance.now() - started) / 1000);
-      throw new Error(`Google timed out (504) after ${seconds}s (${params.model}, ${params.resolution}). ${advice}`);
+      throw new Error(`Google timed out (504) after ${seconds}s (${model}, ${resolution}). ${advice}`);
     }
     if (error instanceof Error && (error.name === 'AbortError' || /signal is aborted/i.test(message))) {
       throw new Error(`No response after ${timeout / 60000} minutes. ${advice}`);
@@ -208,11 +211,53 @@ export async function generateImage(params: GenerationParams): Promise<string> {
     throw error;
   });
 
-  const part = response.candidates?.[0]?.content?.parts?.find(p => !p.thought && p.inlineData?.data && p.inlineData.mimeType?.startsWith('image/'));
-  if (part?.inlineData) {
-    const b64Data = part.inlineData.data;
-    return `data:${part.inlineData.mimeType};base64,${b64Data}`;
-  }
+  const image = response.candidates?.[0]?.content?.parts
+    ?.find(part => !part.thought && part.inlineData?.data && part.inlineData.mimeType?.startsWith('image/'))?.inlineData;
+  if (!image) throw new Error('Google returned no image.');
+  return `data:${image.mimeType};base64,${image.data}`;
+}
 
-  throw new Error("No image generated or returned from Nano Banana");
+export function generateImage(params: GenerationParams): Promise<string> {
+  const { model, resolution, thinkingLevel } = params;
+  return requestImage({
+    apiKey: params.apiKey,
+    model,
+    resolution,
+    parts: [{ text: params.prompt }, ...(params.referenceImages ?? []).map(toImagePart)],
+    config: {
+      imageConfig: {
+        aspectRatio: params.aspectRatio,
+        imageSize: model.startsWith('gemini-2.') ? undefined : resolution,
+      },
+      thinkingConfig: thinkingLevel && getThinkingLevels(model).includes(thinkingLevel)
+        ? { thinkingLevel: SDK_THINKING_LEVELS[thinkingLevel], includeThoughts: false }
+        : undefined,
+      tools: params.useSearchGrounding && supportsSearch(model) ? [{ googleSearch: {} }] : undefined,
+    },
+    imageOptions: params.isTransparent && supportsTransparency(model) ? { background: 'TRANSPARENT' } : undefined,
+  });
+}
+
+export const UPSCALE_MODEL = 'gemini-nano-banana-3';
+export const UPSCALE_MAX_PIXELS = 8192 ** 2;
+export const UPSCALE_SIZES = ['2K', '4K', '8K'] as const satisfies Resolution[];
+
+/** Why Google would refuse to enlarge an image to this size, or an empty string. */
+export function upscaleRefusal({ width, height }: Size, size: typeof UPSCALE_SIZES[number]): string {
+  if (width * height >= (parseInt(size) * 1024) ** 2 * 0.8) return 'Already this large';
+  const patches = Math.ceil(width / 32) * Math.ceil(height / 32);
+  if (size === '8K' && patches <= 2048 && Math.max(width, height) < 4096) return 'Enlarge to 2K first';
+  return '';
+}
+
+/** Enlarges an image as it is. Google accepts neither a prompt nor a ratio here. */
+export function upscaleImage(apiKey: string, source: string, resolution: Resolution): Promise<string> {
+  return requestImage({
+    apiKey,
+    model: UPSCALE_MODEL,
+    resolution,
+    parts: [toImagePart(source)],
+    config: { imageConfig: { imageSize: resolution } },
+    imageOptions: { task: 'UPSCALE' },
+  });
 }

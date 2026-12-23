@@ -53,19 +53,21 @@ export async function renderSmall(stack: BranchLayerStack, limit: number): Promi
 export function useLayerPreviews(activeId: () => string | null) {
   const cache = shallowReactive(new Map<string, { key: string; url: string; blob: Blob; image: HTMLImageElement }>());
   const detail = shallowRef<ImageBitmap | null>(null);
-  function clearDetail() {
-    detail.value?.close();
-    detail.value = null;
+  /** Same as `detail`, for the image it is compared with. */
+  const compareDetail = shallowRef<ImageBitmap | null>(null);
+  function clearDetail(target = detail) {
+    target.value?.close();
+    target.value = null;
   }
   function drop(id: string) {
     const entry = cache.get(id);
     if (entry) URL.revokeObjectURL(entry.url);
     cache.delete(id);
   }
-  function clear() { clearDetail(); for (const id of cache.keys()) drop(id); }
+  function clear() { clearDetail(); clearDetail(compareDetail); for (const id of cache.keys()) drop(id); }
   onScopeDispose(clear);
 
-  function render(stack: BranchLayerStack, limit = 2048) {
+  function render(stack: BranchLayerStack, limit = 2048, target = detail) {
     const { layers, documentWidth, documentHeight, activeNodeId } = stack;
     const { scale, width, height } = fit(stack, limit);
     const zoom = limit > 2048;
@@ -117,7 +119,7 @@ export function useLayerPreviews(activeId: () => string | null) {
       if (zoom) {
         const bitmap = await createImageBitmap(canvas);
         if (cancelled) bitmap.close();
-        else detail.value = bitmap;
+        else target.value = bitmap;
       } else {
         canvas.toBlob(blob => { if (blob) void save(activeNodeId, blob); });
       }
@@ -131,7 +133,7 @@ export function useLayerPreviews(activeId: () => string | null) {
       worker.onmessage = ({ data }) => {
         if (data.error) return fallback();
         if (data.done) return worker?.terminate();
-        if (data.detail) detail.value = data.detail;
+        if (data.detail) target.value = data.detail;
         else void save(data.id, data.blob);
       };
       worker.postMessage({ width, height, zoom, base, layers: pending } satisfies PreviewJob);
@@ -139,5 +141,5 @@ export function useLayerPreviews(activeId: () => string | null) {
     run().catch(fallback);
     return () => { cancelled = true; worker?.terminate(); };
   }
-  return { cache, render, clear, detail, clearDetail };
+  return { cache, render, clear, detail, compareDetail, clearDetail };
 }

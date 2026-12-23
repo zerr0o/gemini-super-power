@@ -1,17 +1,22 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
-import { Check, Plus, Star, X as XIcon } from 'lucide-vue-next';
+import { Check, ChevronsLeftRight, Plus, Star, X as XIcon } from 'lucide-vue-next';
 
 import { ASPECT_RATIO_VALUES, findClosestRatio } from '../services/geminiService';
 import type { AspectRatio } from '../services/geminiService';
 import { fadeInsets, paintFadePreview } from '../services/autoMask';
 import type { LayerMaskPayload } from '../stores/appStore';
+import BitmapCanvas from './BitmapCanvas.vue';
 import { putBlob } from '../services/blobStore';
 import { canvasToBlob, createAlphaMaskCanvas, createMaskCanvas, loadCachedImage, renderLayerComposite, updateAlphaMaskRegion } from '../services/layerRendering';
 
 const props = withDefaults(defineProps<{
   imageSrc: string;
   detail: ImageBitmap | null;
+  /** Earlier version shown on the left of a sliding edge. */
+  compareSrc?: string | null;
+  compareDetail?: ImageBitmap | null;
+  isTransparent?: boolean;
   originalSource: () => Promise<CanvasImageSource>;
   targetRatio: 'auto' | AspectRatio;
   availableRatios: readonly AspectRatio[];
@@ -33,6 +38,9 @@ const props = withDefaults(defineProps<{
   /** Share of the zone faded on each side. 0 turns the automatic mask off. */
   fadeRatio?: number;
 }>(), {
+  compareSrc: null,
+  compareDetail: null,
+  isTransparent: false,
   previewSrc: null,
   overlaySrc: null,
   overlayOpacity: 0.5,
@@ -82,6 +90,7 @@ export interface MaskEditableLayer {
 
 export interface MaskEditorState {
   canUndo: boolean;
+  canRedo: boolean;
   hasMask: boolean;
   isDirty: boolean;
   targetNodeId: string | null;
@@ -104,13 +113,6 @@ const ZOOM_STEP = 0.1;
 
 const containerRef = ref<HTMLDivElement | null>(null);
 const imageRef = ref<HTMLImageElement | null>(null);
-const detailCanvas = ref<HTMLCanvasElement | null>(null);
-watch([detailCanvas, () => props.detail], ([canvas, bitmap]) => {
-  if (!canvas || !bitmap?.width) return;
-  canvas.width = bitmap.width;
-  canvas.height = bitmap.height;
-  canvas.getContext('bitmaprenderer')?.transferFromImageBitmap(bitmap);
-}, { flush: 'post' });
 const liveCompositeCanvasRef = ref<HTMLCanvasElement | null>(null);
 
 const mode = ref<'idle' | 'draw' | 'drag' | 'resize-nw' | 'resize-ne' | 'resize-se' | 'resize-sw' | 'pan'>('idle');
@@ -149,7 +151,9 @@ let alphaMaskDirtyRect: { x: number; y: number; w: number; h: number } | null = 
 let maskPersistToken = 0;
 const TILE_SIZE = 128;
 type StrokeTiles = Map<number, ImageData>;
-const maskUndoStack: (StrokeTiles | HTMLCanvasElement)[] = [];
+type MaskSnapshot = StrokeTiles | HTMLCanvasElement;
+const maskUndoStack: MaskSnapshot[] = [];
+const maskRedoStack: MaskSnapshot[] = [];
 
 function expandDirtyRect(cx: number, cy: number, radius: number) {
   const rect = {
@@ -298,9 +302,10 @@ function emitViewState() {
   });
 }
 
-function pushMaskUndoSnapshot(snapshot: StrokeTiles | HTMLCanvasElement = new Map()) {
+function pushMaskUndoSnapshot(snapshot: MaskSnapshot = new Map()) {
   maskUndoStack.push(snapshot);
   if (maskUndoStack.length > 24) maskUndoStack.shift();
+  maskRedoStack.length = 0;
 }
 
 // Capture each touched tile once, before the first stamp that overlaps it.
@@ -324,6 +329,7 @@ function saveBrushTiles(ctx: CanvasRenderingContext2D, x: number, y: number) {
 function emitMaskState() {
   emit('mask-state-change', {
     canUndo: maskUndoStack.length > 0,
+    canRedo: maskRedoStack.length > 0,
     hasMask: !!currentMaskDataUrl.value || hasDirtyMask.value,
     isDirty: hasDirtyMask.value,
     targetNodeId: selectedMaskLayer.value?.nodeId || null,
@@ -411,6 +417,7 @@ async function loadMaskEditorState() {
     isAlphaMaskDirty = false;
     alphaMaskDirtyRect = null;
     maskUndoStack.length = 0;
+    maskRedoStack.length = 0;
     hasDirtyMask.value = false;
     clearLiveCompositeCaches();
     emitMaskState();
@@ -437,6 +444,7 @@ async function loadMaskEditorState() {
   currentMaskNodeId.value = layer.nodeId;
   currentMaskDataUrl.value = nextMaskDataUrl;
   maskUndoStack.length = 0;
+  maskRedoStack.length = 0;
   hasDirtyMask.value = false;
   clearLiveCompositeCaches();
   emitMaskState();
@@ -1173,6 +1181,15 @@ function handleWheel(e: WheelEvent) {
   setZoom(Number(nextZoom.toFixed(2)), anchor);
 }
 
+const split = ref(50);
+const isComparing = computed(() => !!props.compareSrc && !props.maskEditEnabled);
+watch(isComparing, active => { if (active) cancelCrop(); });
+function startCompare(event: MouseEvent) {
+  // Ctrl+drag still pans. Anything else belongs to the slider, not to a new zone.
+  if (event.ctrlKey) event.preventDefault();
+  else event.stopPropagation();
+}
+
 const OUTSIDE_DIMMING = 0.6;
 const fadeCanvas = ref<HTMLCanvasElement | null>(null);
 const selectionFade = computed(() => {
@@ -1240,21 +1257,26 @@ function cancelCrop() {
   emit('update:selectionPx', 0, 0);
 }
 
-async function undoMaskStroke() {
+/** Puts the last state of one history back, and hands what it replaces to the other. */
+async function restoreMask(from: MaskSnapshot[], to: MaskSnapshot[]) {
   const canvas = maskCanvas.value;
   if (!canvas || !selectedMaskLayer.value || isMaskPainting.value) return;
-  const previous = maskUndoStack.pop();
-  if (!previous) return;
-  if (previous instanceof Map) {
+  const snapshot = from.pop();
+  if (!snapshot) return;
+  if (snapshot instanceof Map) {
     const ctx = canvas.getContext('2d')!;
-    for (const [key, tile] of previous) {
+    const replaced: StrokeTiles = new Map();
+    for (const [key, tile] of snapshot) {
       const x = key % canvas.width;
       const y = Math.floor(key / canvas.width);
+      replaced.set(key, ctx.getImageData(x, y, tile.width, tile.height));
       ctx.putImageData(tile, x, y);
       expandDirtyRect(x + TILE_SIZE / 2, y + TILE_SIZE / 2, TILE_SIZE / 2);
     }
+    to.push(replaced);
   } else {
-    maskCanvas.value = previous;
+    to.push(canvas);
+    maskCanvas.value = snapshot;
     alphaMaskDirtyRect = null;
   }
   isAlphaMaskDirty = true;
@@ -1263,6 +1285,8 @@ async function undoMaskStroke() {
   scheduleLiveCompositeRender();
   await persistMask();
 }
+const undoMaskStroke = () => restoreMask(maskUndoStack, maskRedoStack);
+const redoMaskStroke = () => restoreMask(maskRedoStack, maskUndoStack);
 
 function resetMaskStroke() {
   const layer = selectedMaskLayer.value;
@@ -1412,6 +1436,7 @@ defineExpose({
   cancelCrop,
   selectAll,
   undoMaskStroke,
+  redoMaskStroke,
   resetMaskStroke,
   imageRef,
   zoomIn,
@@ -1419,7 +1444,6 @@ defineExpose({
   resetView,
   zoomPercent,
   hasActiveSelection: computed(() => boxMetrics.value.w > 20 && boxMetrics.value.h > 20),
-  canUndoMask: computed(() => maskUndoStack.length > 0),
 });
 </script>
 
@@ -1450,14 +1474,13 @@ defineExpose({
         </div>
       </div>
 
-      <div class="absolute z-0" :style="stageStyle">
+      <div class="absolute z-0 rounded" :class="{ checkerboard: isTransparent }" :style="stageStyle">
         <canvas
           v-if="shouldRenderLiveComposite"
           ref="liveCompositeCanvasRef"
           class="absolute inset-0 w-full h-full pointer-events-none shadow-2xl rounded">
         </canvas>
-        <canvas v-else-if="detail" ref="detailCanvas"
-          class="w-full h-full pointer-events-none shadow-2xl rounded" />
+        <BitmapCanvas v-else-if="detail" :bitmap="detail" class="w-full h-full pointer-events-none shadow-2xl rounded" />
         <img
           v-else
           :src="imageSrc"
@@ -1470,8 +1493,26 @@ defineExpose({
           :style="{ opacity: overlayOpacity }"
           draggable="false" />
 
+        <template v-if="isComparing">
+          <div class="checkerboard pointer-events-none absolute inset-0 rounded" :style="{ clipPath: `inset(0 ${100 - split}% 0 0)` }">
+            <BitmapCanvas v-if="compareDetail" :bitmap="compareDetail" class="size-full rounded" />
+            <img v-else :src="compareSrc!" class="size-full rounded object-fill" draggable="false" />
+          </div>
+          <div class="pointer-events-none absolute inset-y-0 -translate-x-1/2 bg-white shadow-[0_0_6px_rgba(0,0,0,0.8)]"
+            :style="{ left: `${split}%`, width: `${2 / zoom}px` }">
+            <span class="absolute left-1/2 top-1/2 flex size-8 items-center justify-center rounded-full bg-white text-black shadow-lg"
+              :style="{ transform: `translate(-50%, -50%) scale(${1 / zoom})` }">
+              <ChevronsLeftRight :size="16" />
+            </span>
+          </div>
+          <!-- A native slider over the image: it can be dragged from anywhere, and moved with the arrow keys. -->
+          <input v-model.number="split" type="range" min="0" max="100" step="0.1" aria-label="Comparison position"
+            class="compare-range absolute inset-0 m-0 size-full cursor-ew-resize opacity-0"
+            @mousedown="startCompare" @mousemove="mode !== 'pan' && $event.stopPropagation()" @dblclick.stop />
+        </template>
+
         <div
-          v-if="!props.maskEditEnabled && boxMetrics.w > 0"
+          v-if="!props.maskEditEnabled && !isComparing && boxMetrics.w > 0"
           class="absolute border-2 border-primary z-20 cursor-move"
           :style="{ left: boxMetrics.x + 'px', top: boxMetrics.y + 'px', width: boxMetrics.w + 'px', height: boxMetrics.h + 'px', boxShadow: `0 0 0 9999px rgba(0,0,0,${OUTSIDE_DIMMING})` }"
           @mousedown.stop="startDrag">
@@ -1489,8 +1530,13 @@ defineExpose({
       </div>
     </template>
 
+    <template v-if="isComparing">
+      <span class="pointer-events-none absolute left-2 top-2 z-20 rounded bg-black/75 px-2 py-0.5 text-[11px]">Before</span>
+      <span class="pointer-events-none absolute right-2 top-2 z-20 rounded bg-black/75 px-2 py-0.5 text-[11px]">After</span>
+    </template>
+
     <div
-      v-if="renderBox && !props.maskEditEnabled && boxMetrics.w > 1 && mode === 'idle'"
+      v-if="renderBox && !props.maskEditEnabled && !isComparing && boxMetrics.w > 1 && mode === 'idle'"
       class="absolute z-40 flex gap-2"
       :style="cropToolbarStyle"
       style="isolation: isolate;">
@@ -1532,3 +1578,14 @@ defineExpose({
     </div>
   </div>
 </template>
+
+<style scoped>
+.checkerboard {
+  background: repeating-conic-gradient(#2b2b2b 0 25%, #1b1b1b 0 50%) 0 0 / 20px 20px;
+}
+
+/* A thumb without width makes the edge follow the pointer exactly. */
+.compare-range::-webkit-slider-thumb {
+  width: 0;
+}
+</style>
