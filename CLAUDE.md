@@ -68,6 +68,7 @@ Two-tier IndexedDB strategy to keep metadata compact:
 | `src/views/GenerationView.vue` | Main canvas + prompt + generation UI (~2000 lines) |
 | `src/components/CanvasSelection.vue` | Canvas mask painting with brush controls (~1450 lines) |
 | `src/components/HistoryGraph.vue` | Node tree graph visualization |
+| `src/components/BranchPanel.vue` | Branch list shown over the sidebar while `A` is held |
 | `src/components/NodeInspector.vue` | Node metadata inspector |
 | `src/components/ProjectPicker.vue` | Project dialog: thumbnails, open, create, rename, delete |
 | `src/components/LayerMaskStudio.vue` | Branch-wide mask editing workspace |

@@ -8,7 +8,7 @@ https://github.com/user-attachments/assets/c03f60c4-fd63-442b-acd6-5c0499243b7d
 
 - Gemini image generation, with the model list loaded from the Google API and output up to 8K
 - Branch-based node history with parent/child navigation
-- Before/after lineage preview with `A`, `Up`, `Down`, and `Space`
+- Before/after lineage preview with `A`, `Up`, `Down`, `Left`, `Right`, and `Space`. The branch is listed in the sidebar, so nothing covers the image
 - Layer-based export package and PSD export
 - Live layer mask painting on the generation canvas
 - Retry a generated image: go back to its parent with the same zone, references, prompt, and settings, then edit the prompt

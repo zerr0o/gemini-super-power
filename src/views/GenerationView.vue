@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ref, nextTick, computed, watch, onMounted, onBeforeUnmount } from 'vue';
+import { ref, nextTick, computed, watch, onMounted, onBeforeUnmount, shallowReactive } from 'vue';
 import { Brush, ChevronDown, ChevronUp, Eye, EyeOff, Type, Search, Loader2, Info, RotateCcw, Undo2, X, Upload, Image as ImageIcon, Star, TriangleAlert } from 'lucide-vue-next';
+import BranchPanel, { type BranchStep } from '../components/BranchPanel.vue';
 import ScaledImage from '../components/ScaledImage.vue';
 import CanvasSelection, {
   type CropConfirmAction,
@@ -207,69 +208,24 @@ function siblingsOfParent(parentId: string | null): ImageNode[] {
   return nodesByParent.value.get(parentId) ?? [];
 }
 
-interface PreviewRow {
-  ids: string[];
-  selectedId: string | null;
-  isChildRow: boolean;
-}
-
-const previewRows = computed<PreviewRow[]>(() => {
-  const path = previewPathNodes.value;
-  if (path.length === 0) return [];
-
-  const rows: PreviewRow[] = [];
-  let parentId: string | null = null;
-  for (const pathNode of path) {
-    rows.push({
-      ids: siblingsOfParent(parentId).map(node => node.id),
-      selectedId: pathNode.id,
-      isChildRow: false,
-    });
-    parentId = pathNode.id;
-  }
-
-  const children = siblingsOfParent(parentId);
-  if (children.length > 0) {
-    rows.push({ ids: children.map(node => node.id), selectedId: null, isChildRow: true });
-  }
-  return rows;
+const branchSteps = computed<BranchStep[]>(() => {
+  const path = [...previewPathNodes.value];
+  const here = path.length - 1;
+  // Keep the steps below listed, so the list stays still while the selection moves up and down.
+  for (let next = path[here] && nextStep(path[here]); next; next = nextStep(next)) path.push(next);
+  return path.map((node, index) => ({
+    tiles: siblingsOfParent(node.parentId ?? null),
+    selected: node,
+    place: index < here ? 'before' : index === here ? 'here' : 'after',
+  }));
 });
 
-function selectPreviewTile(tileId: string) {
-  previewedNodeId.value = tileId;
-}
-
-const previewSiblingInfo = computed(() => {
-  const node = previewLineageNode.value;
-  if (!node) return null;
-  const siblings = siblingsOfParent(node.parentId ?? null);
-  if (siblings.length < 2) return null;
-  const position = siblings.findIndex(sibling => sibling.id === node.id);
-  return { index: position + 1, total: siblings.length };
-});
 const previewLineageImageSrc = computed(() => {
   const previewNode = previewLineageNode.value;
   if (!previewNode) return null;
 
   return previews.cache.get(previewNode.id)?.url || getNodePreviewImage(previewNode);
 });
-const previewLineageLabel = computed(() => {
-  const previewNode = previewLineageNode.value;
-  if (!previewNode) return '';
-
-  let label: string;
-  if (previewPathNodes.value.length === 1) {
-    label = 'Original';
-  } else if (previewNode.id === activeImageNode.value?.id) {
-    label = 'Current';
-  } else {
-    label = `Step ${previewPathNodes.value.length}`;
-  }
-
-  const siblings = previewSiblingInfo.value;
-  return siblings ? `Var ${siblings.index}/${siblings.total} · ${label}` : label;
-});
-
 // Every image generated below a node, at any depth.
 const subImageCounts = computed(() => {
   const counts = new Map<string, number>();
@@ -285,12 +241,6 @@ const subImageCounts = computed(() => {
   return counts;
 });
 
-const previewTileCount = computed(() =>
-  previewRows.value.reduce((sum, row) => sum + row.ids.length, 0)
-);
-const isShowingLineageTimeline = computed(() =>
-  isShowingParentPreview.value && previewTileCount.value > 1
-);
 const workspaceName = computed(() => store.activeWorkspace?.name || 'workspace');
 const editableMaskLayers = computed<MaskEditableLayer[]>(() =>
   (branchLayerStack.value?.layers ?? []).map(layer => ({
@@ -531,11 +481,6 @@ function getNodePreviewImage(
 }
 
 const nodesById = computed(() => new Map(store.nodes.map(node => [node.id, node])));
-function tilePreview(tileId: string) {
-  const node = nodesById.value.get(tileId);
-  return node ? getNodePreviewImage(node) : '';
-}
-
 function clampIndex(value: number, min: number, max: number) {
   return Math.max(min, Math.min(max, value));
 }
@@ -548,7 +493,7 @@ function removePrimaryReference() {
 }
 
 // Going down returns to the version last visited, not always to the first variation.
-const lastVisitedChild = new Map<string, string>();
+const lastVisitedChild = shallowReactive(new Map<string, string>());
 function rememberPath(path: ImageNode[]) {
   for (const node of path) if (node.parentId) lastVisitedChild.set(node.parentId, node.id);
 }
@@ -603,20 +548,6 @@ function hideLineagePreview() {
   isShowingParentPreview.value = false;
   previewedNodeId.value = null;
 }
-
-const treePanelRef = ref<HTMLDivElement | null>(null);
-function centerPreviewedStep() {
-  const panel = treePanelRef.value;
-  const node = previewLineageNode.value;
-  if (!panel || !node) return;
-  panel
-    .querySelector<HTMLElement>(`[data-step-id="${node.id}"]`)
-    ?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
-}
-
-watch(previewedNodeId, () => {
-  void nextTick(() => centerPreviewedStep());
-});
 
 function createReferenceId() {
   return `ref-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1356,9 +1287,13 @@ function handleGlobalKeyDown(e: KeyboardEvent) {
 
   if (!isSpace) return;
   if (!canUseParentShortcut(e.target)) return;
-  if (!isHoldingParentPreviewKey.value || !isShowingParentPreview.value || !previewLineageNode.value) return;
+  if (!isHoldingParentPreviewKey.value || !isShowingParentPreview.value) return;
 
   e.preventDefault();
+  openPreviewedVersion();
+}
+
+function openPreviewedVersion() {
   const targetNode = previewLineageNode.value;
   if (!targetNode) return;
   suppressParentPreviewUntilKeyup.value = true;
@@ -1434,97 +1369,48 @@ watch(() => store.activeNodeId, () => {
 
 <template>
   <main v-show="isActive" class="flex-1 relative bg-[#111] overflow-hidden flex flex-col">
-    <div
+    <div v-show="!isShowingParentPreview"
       class="absolute top-4 left-1/2 -translate-x-1/2 z-50 bg-surface/80 backdrop-blur-md px-4 py-2 rounded-full border border-border flex items-center gap-4 text-sm shadow-xl tooltip-container">
-      <template v-if="isShowingParentPreview && previewLineageNode">
-        <span class="text-[11px] text-textMuted tracking-wide">
-          {{ previewLineageLabel }}: <span class="text-textMain font-semibold">Up/Down</span> to navigate<template v-if="previewSiblingInfo">, <span class="text-textMain font-semibold">Left/Right</span> for variations</template>,
-          release <span class="text-textMain font-semibold">A</span> to return,
-          press <span class="text-textMain font-semibold">Space</span> to restore this version
-        </span>
-      </template>
-      <template v-else>
-        <button
-          class="w-6 h-6 rounded-full border border-border text-textMuted hover:text-primary hover:border-primary transition-colors text-xs flex items-center justify-center"
-          @click="zoomOutCanvas"
-          :disabled="!activeImageNode">
-          -
-        </button>
-        <span class="text-textMuted text-xs min-w-[72px] text-center">Zoom: {{ canvasView.zoomPercent }}%</span>
-        <button
-          class="w-6 h-6 rounded-full border border-border text-textMuted hover:text-primary hover:border-primary transition-colors text-xs flex items-center justify-center"
-          @click="zoomInCanvas"
-          :disabled="!activeImageNode">
-          +
-        </button>
-        <button
-          class="text-[11px] transition-colors"
-          :class="canvasView.zoomPercent === 100 ? 'text-textMuted opacity-40 cursor-default pointer-events-none' : 'text-textMuted hover:text-primary opacity-100'"
-          :disabled="canvasView.zoomPercent === 100"
-          @click="resetCanvasView">
-          Reset
-        </button>
-        <div class="w-px h-4 bg-border"></div>
-        <span
-          class="text-[11px] transition-colors"
-          :class="canvasView.canPan ? 'text-textMuted opacity-100' : 'text-textMuted opacity-40'">
-          Ctrl+drag to pan
-        </span>
-        <button
-          class="hover:text-primary transition-colors flex items-center gap-1 text-xs"
-          :class="{ 'text-primary': useSearchGrounding }"
-          v-if="supportsSearch(model)"
-          @click="useSearchGrounding = !useSearchGrounding"
-          title="Enable Google Search Grounding to let the AI fetch realtime data for prompt accuracy.">
-          <Search :size="12" /> Search Grounding
-          <Info :size="10" class="opacity-50 inline-block" />
-        </button>
-      </template>
+      <button
+        class="w-6 h-6 rounded-full border border-border text-textMuted hover:text-primary hover:border-primary transition-colors text-xs flex items-center justify-center"
+        @click="zoomOutCanvas"
+        :disabled="!activeImageNode">
+        -
+      </button>
+      <span class="text-textMuted text-xs min-w-[72px] text-center">Zoom: {{ canvasView.zoomPercent }}%</span>
+      <button
+        class="w-6 h-6 rounded-full border border-border text-textMuted hover:text-primary hover:border-primary transition-colors text-xs flex items-center justify-center"
+        @click="zoomInCanvas"
+        :disabled="!activeImageNode">
+        +
+      </button>
+      <button
+        class="text-[11px] transition-colors"
+        :class="canvasView.zoomPercent === 100 ? 'text-textMuted opacity-40 cursor-default pointer-events-none' : 'text-textMuted hover:text-primary opacity-100'"
+        :disabled="canvasView.zoomPercent === 100"
+        @click="resetCanvasView">
+        Reset
+      </button>
+      <div class="w-px h-4 bg-border"></div>
+      <span
+        class="text-[11px] transition-colors"
+        :class="canvasView.canPan ? 'text-textMuted opacity-100' : 'text-textMuted opacity-40'">
+        Ctrl+drag to pan
+      </span>
+      <button
+        class="hover:text-primary transition-colors flex items-center gap-1 text-xs"
+        :class="{ 'text-primary': useSearchGrounding }"
+        v-if="supportsSearch(model)"
+        @click="useSearchGrounding = !useSearchGrounding"
+        title="Enable Google Search Grounding to let the AI fetch realtime data for prompt accuracy.">
+        <Search :size="12" /> Search Grounding
+        <Info :size="10" class="opacity-50 inline-block" />
+      </button>
     </div>
 
     <div class="flex-1 flex overflow-hidden p-8 items-center justify-center">
       <template v-if="activeImageNode">
         <div class="relative w-full h-full">
-          <div
-            v-if="isShowingLineageTimeline"
-            class="absolute bottom-6 left-1/2 -translate-x-1/2 z-30 w-[min(880px,calc(100%-5rem))] rounded-2xl border border-border bg-surface/85 backdrop-blur-md shadow-xl p-3">
-            <div
-              ref="treePanelRef"
-              class="flex max-h-[36vh] flex-col gap-2 overflow-y-auto pr-1 gv-filmstrip-scroll">
-              <div
-                v-for="(row, rowIndex) in previewRows"
-                :key="rowIndex"
-                class="flex items-center gap-1.5">
-                <span class="w-5 shrink-0 text-right text-[9px] tabular-nums text-textMuted/50">{{ rowIndex + 1 }}</span>
-                <div class="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5 gv-filmstrip-scroll">
-                  <button
-                    v-for="tileId in row.ids"
-                    :key="tileId"
-                    :data-step-id="tileId"
-                    class="relative shrink-0 rounded-lg border p-0.5 transition-all duration-150 ease-out"
-                    :class="tileId === row.selectedId
-                      ? 'border-primary bg-primary/10 shadow-[0_0_14px_rgba(250,204,21,0.28)]'
-                      : tileId === activeImageNode?.id
-                        ? 'border-green-400/50 bg-white/5'
-                        : row.isChildRow
-                          ? 'border-border/60 bg-background/30 opacity-70 hover:opacity-100 hover:border-primary/40'
-                          : 'border-border bg-background/40 hover:border-primary/40 hover:bg-white/5'"
-                    @mouseenter="isHoldingParentPreviewKey ? selectPreviewTile(tileId) : null">
-                    <img
-                      v-if="tilePreview(tileId)"
-                      :src="tilePreview(tileId)"
-                      class="h-12 w-[74px] rounded-md object-cover"
-                      draggable="false" />
-                    <div v-else class="h-12 w-[74px] rounded-md bg-black"></div>
-                    <span data-sub-images title="Images generated below this one"
-                      class="absolute bottom-1 right-1 min-w-4 rounded-full bg-black/80 px-1 text-center text-[10px] font-semibold leading-4 tabular-nums"
-                      :class="subImageCounts.get(tileId) ? 'text-primary' : 'text-white/60'">{{ subImageCounts.get(tileId) }}</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-
           <CanvasSelection
             :key="activeImageNode.id"
             ref="canvasRef"
@@ -1559,7 +1445,7 @@ watch(() => store.activeNodeId, () => {
             @update:brush-hardness="h => maskBrushHardness = h" />
 
           <div
-            v-show="!isMaskEditorEnabled"
+            v-show="!isMaskEditorEnabled && !isShowingParentPreview"
             class="absolute bottom-4 right-4 z-30 rounded-2xl border border-border bg-surface/88 backdrop-blur-md shadow-xl p-3 flex flex-col gap-3 transition-all"
             :class="isDensityPanelCollapsed ? 'w-auto min-w-[180px]' : 'w-[250px]'">
             <div class="flex items-center justify-between gap-3">
@@ -1639,6 +1525,9 @@ watch(() => store.activeNodeId, () => {
   </main>
 
   <aside v-show="isActive" class="w-80 bg-surface border-l border-border flex flex-col relative">
+    <BranchPanel v-if="isShowingParentPreview && branchSteps.length" :steps="branchSteps" :current-id="store.activeNodeId"
+      :sub-image-counts="subImageCounts" :thumbnail="getNodePreviewImage"
+      @preview="id => previewedNodeId = id" @open="openPreviewedVersion" />
     <div
       v-if="errorMsg"
       class="absolute top-0 left-0 w-full bg-red-900/40 text-red-200 text-xs p-2 z-50 break-words border-b border-red-500/50">
@@ -2139,14 +2028,6 @@ watch(() => store.activeNodeId, () => {
 .gv-mask-range:focus-visible {
   outline: 1px solid rgba(250, 204, 21, 0.5);
   outline-offset: 3px;
-}
-
-.gv-filmstrip-scroll {
-  scrollbar-width: none;
-}
-
-.gv-filmstrip-scroll::-webkit-scrollbar {
-  display: none;
 }
 
 .fade-enter-active { transition: opacity 0.15s ease; }
