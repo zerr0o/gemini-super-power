@@ -1,9 +1,9 @@
 import type { ImageNode, ReferenceImageAsset } from '../stores/appStore';
 import { readDataUrl } from './blobStore';
+import { saveFile } from './fileSaver';
 import { measureImage } from './imageDimensions';
 import { canvasToDataUrl, createMaskCanvas, createMaskedLayerCanvas, renderLayerComposite } from './layerRendering';
 import type { PsdLayerInput, PsdWorkerInput } from './psdBinaryHelpers';
-import { toBase64 as psdToBase64, assemblePsd } from './psdBinaryHelpers';
 
 export type BranchLayerKind = 'root' | 'patch' | 'full-frame';
 type ExportFileEncoding = 'utf8' | 'base64' | 'data-url';
@@ -53,7 +53,7 @@ export interface BranchPsdExport {
   width: number;
   height: number;
   layerCount: number;
-  dataBase64: string;
+  file: Blob;
 }
 
 function sanitizeSegment(value: string, fallback: string): string {
@@ -190,15 +190,6 @@ async function createPositionedLayerPng(
   return canvasToDataUrl(canvas);
 }
 
-let psdWorker: Worker | null = null;
-
-function getPsdWorker(): Worker {
-  if (!psdWorker) {
-    psdWorker = new Worker(new URL('../workers/psdAssembler.worker.ts', import.meta.url), { type: 'module' });
-  }
-  return psdWorker;
-}
-
 async function preparePsdInput(stack: BranchLayerStack): Promise<PsdWorkerInput> {
   const layerInputs: PsdLayerInput[] = [];
 
@@ -229,31 +220,21 @@ async function preparePsdInput(stack: BranchLayerStack): Promise<PsdWorkerInput>
   };
 }
 
-async function writePsdInWorker(stack: BranchLayerStack): Promise<string> {
+async function writePsd(stack: BranchLayerStack): Promise<Blob> {
   const input = await preparePsdInput(stack);
-
+  const worker = new Worker(new URL('../workers/psdAssembler.worker.ts', import.meta.url), { type: 'module' });
   try {
-    const worker = getPsdWorker();
-    const transferables = [
-      input.compositeRgba,
-      ...input.layers.map(l => l.rgba),
-      ...input.layers.filter(l => l.maskGrayscale).map(l => l.maskGrayscale!),
-    ];
-
-    return new Promise<string>((resolve, reject) => {
-      worker.onmessage = (event) => {
-        if (event.data.error) {
-          reject(new Error(event.data.error));
-        } else {
-          resolve(event.data.base64);
-        }
-      };
-      worker.onerror = (err) => reject(err);
-      worker.postMessage(input, transferables);
+    return await new Promise<Blob>((resolve, reject) => {
+      worker.onmessage = ({ data }) => data.file ? resolve(data.file) : reject(new Error(data.error));
+      worker.onerror = () => reject(new Error('PSD worker unavailable.'));
+      worker.postMessage(input, [
+        input.compositeRgba,
+        ...input.layers.map(layer => layer.rgba),
+        ...input.layers.flatMap(layer => layer.maskGrayscale ?? []),
+      ]);
     });
-  } catch {
-    const psdBytes = assemblePsd(input);
-    return psdToBase64(psdBytes);
+  } finally {
+    worker.terminate();
   }
 }
 
@@ -444,24 +425,15 @@ export async function buildBranchPsdExport(
   workspaceName = 'workspace',
 ): Promise<BranchPsdExport> {
   const stack = await buildBranchLayerStack(nodes, activeNodeId, workspaceName);
-  const dataBase64 = await writePsdInWorker(stack);
+  const file = await writePsd(stack);
 
   return {
     defaultFileName: `${sanitizeSegment(`${workspaceName}-${stack.activeNodeId}`, 'layer-export')}.psd`,
     width: stack.documentWidth,
     height: stack.documentHeight,
     layerCount: stack.layers.length,
-    dataBase64,
+    file,
   };
-}
-
-function triggerDownload(fileName: string, blob: Blob) {
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = fileName;
-  anchor.click();
-  URL.revokeObjectURL(url);
 }
 
 export async function saveLayerExportBundle(bundle: BranchLayerExportBundle): Promise<string> {
@@ -478,25 +450,4 @@ export async function saveLayerExportBundle(bundle: BranchLayerExportBundle): Pr
   return outputPath as string;
 }
 
-export async function saveBranchPsdExport(psd: BranchPsdExport): Promise<string> {
-  const savedPath = await window.ipcRenderer?.invoke('desktop:save-file', {
-    title: 'Export Layered PSD',
-    defaultPath: psd.defaultFileName,
-    filters: [{ name: 'Photoshop Document', extensions: ['psd'] }],
-    contents: psd.dataBase64,
-    encoding: 'base64',
-  });
-
-  if (savedPath) {
-    return savedPath as string;
-  }
-
-  const binary = atob(psd.dataBase64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-
-  triggerDownload(psd.defaultFileName, new Blob([bytes], { type: 'image/vnd.adobe.photoshop' }));
-  return psd.defaultFileName;
-}
+export const saveBranchPsdExport = (psd: BranchPsdExport) => saveFile(psd.defaultFileName, psd.file);

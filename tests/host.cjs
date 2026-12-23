@@ -1,6 +1,6 @@
 // Electron side of the tests: opens the window and plays the part of the main process.
 const { app, BrowserWindow, ipcMain, session } = require('electron');
-const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
+const { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
 
 const { TEST_URL, TEST_FILES, TEST_FILTER, TEST_DATA } = process.env;
@@ -9,14 +9,15 @@ app.setPath('userData', TEST_DATA);
 
 let win;
 let saved = [];
+let refuseNextSave = false;
 const updaterState = { enabled: false, status: 'disabled', currentVersion: 'test', availableVersion: null, progress: null, message: '', feedUrl: null };
 ipcMain.handle('app-updater:get-state', () => updaterState);
 ipcMain.handle('app-updater:check', () => updaterState);
-ipcMain.handle('desktop:save-file', (_event, payload) => { saved.push(payload); return `/saved/${payload.defaultPath ?? 'file'}`; });
 ipcMain.handle('desktop:save-directory-files', (_event, payload) => { saved.push(payload); return '/saved/folder'; });
 
 const commands = {
-  saved: () => saved,
+  savedFolders: () => saved,
+  refuseNextSave: () => { refuseNextSave = true; },
   resize: (width, height) => win.setContentSize(width, height),
   // Real input events, for what a synthetic DOM event cannot trigger.
   press: keyCode => { for (const type of ['keyDown', 'keyUp']) win.webContents.sendInputEvent({ type, keyCode }); },
@@ -25,6 +26,7 @@ const commands = {
     writeFileSync(file, Buffer.from(base64, 'base64'));
     return file;
   },
+  listFiles: () => readdirSync(TEST_DATA).filter(name => /\.(png|psd|gsproject)$/.test(name)),
   readFile: name => readFileSync(path.join(TEST_DATA, name)).toString('base64'),
   async pick(selector, file) {
     const cdp = win.webContents.debugger;
@@ -50,14 +52,20 @@ function evaluate(code) {
 async function open(partition) {
   win?.destroy();
   saved = [];
+  for (const name of commands.listFiles()) unlinkSync(path.join(TEST_DATA, name));
   const { webRequest } = session.fromPartition(partition);
   // Tests must never reach Google.
   webRequest.onBeforeRequest({ urls: ['https://*/*'] }, (_details, done) => done({ cancel: true }));
   session.fromPartition(partition).removeAllListeners('will-download');
   session.fromPartition(partition).on('will-download', (_event, item) => {
-    const name = item.getFilename();
-    item.setSavePath(path.join(TEST_DATA, name));
-    item.once('done', (_done, state) => win.webContents.send('desktop:download-done', { name, state }));
+    if (refuseNextSave) {
+      refuseNextSave = false;
+      item.cancel();
+      win.webContents.send('desktop:download-done', { url: item.getURL(), state: 'cancelled', path: '' });
+      return;
+    }
+    item.setSavePath(path.join(TEST_DATA, item.getFilename()));
+    item.once('done', (_done, state) => win.webContents.send('desktop:download-done', { url: item.getURL(), state, path: item.getSavePath() }));
   });
   win = new BrowserWindow({
     show: false, width: 1600, height: 1000, useContentSize: true,

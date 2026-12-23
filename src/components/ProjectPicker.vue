@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue';
-import { Image as ImageIcon, Pencil, Plus, Trash2, X } from 'lucide-vue-next';
+import { Download, Image as ImageIcon, Loader2, Pencil, Plus, Trash2, Upload, X } from 'lucide-vue-next';
+import { isCancelled, saveFile } from '../services/fileSaver';
+import { PROJECT_EXTENSION } from '../services/projectFile';
 import { useAppStore } from '../stores/appStore';
 
 const emit = defineEmits<{ close: [] }>();
@@ -10,6 +12,10 @@ const nameInput = ref<HTMLInputElement[]>([]);
 const editingId = ref<string | null>(null);
 const draftName = ref('');
 const deletingId = ref<string | null>(null);
+const importInput = ref<HTMLInputElement | null>(null);
+// The project being exported, or 'import'.
+const busy = ref<string | null>(null);
+const message = ref<{ text: string; isError: boolean } | null>(null);
 
 const projects = computed(() => store.workspaces.map(ws => {
   const cover = ws.nodes.find(node => node.id === ws.activeNodeId) ?? ws.nodes[ws.nodes.length - 1];
@@ -38,6 +44,37 @@ function close() {
 function openProject(id: string) {
   store.setActiveWorkspace(id);
   close();
+}
+
+async function exportProject(id: string, name: string) {
+  busy.value = id;
+  message.value = null;
+  try {
+    const { file, missing } = await store.exportWorkspace(id);
+    const path = await saveFile(`${name}.${PROJECT_EXTENSION}`, file);
+    message.value = { text: `Saved to ${path}${missing ? `. ${missing} missing images were left out.` : ''}`, isError: missing > 0 };
+  } catch (error) {
+    if (!isCancelled(error)) message.value = { text: error instanceof Error ? error.message : 'Export failed.', isError: true };
+  } finally {
+    busy.value = null;
+  }
+}
+
+async function importProject(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  busy.value = 'import';
+  message.value = null;
+  try {
+    await store.importWorkspace(file);
+    close();
+  } catch (error) {
+    message.value = { text: error instanceof Error ? error.message : 'Import failed.', isError: true };
+  } finally {
+    busy.value = null;
+  }
 }
 
 function createProject() {
@@ -74,8 +111,14 @@ function deleteProject(id: string) {
       <header class="flex shrink-0 items-center gap-3 border-b border-border px-6 py-4">
         <h2 id="projects-title" class="text-lg font-bold">Projects</h2>
         <span class="text-sm tabular-nums text-text-muted">{{ projects.length }}</span>
+        <button type="button" :disabled="!!busy" title="Open a project file" @click="importInput?.click()"
+          class="ml-auto flex items-center gap-2 rounded-lg border border-border px-3.5 py-2 text-sm font-medium transition-colors hover:bg-surface-hover disabled:opacity-50">
+          <Loader2 v-if="busy === 'import'" :size="16" class="animate-spin" />
+          <Upload v-else :size="16" /> Import
+        </button>
+        <input ref="importInput" type="file" class="hidden" :accept="`.${PROJECT_EXTENSION}`" @change="importProject" />
         <button type="button" @click="createProject"
-          class="ml-auto flex items-center gap-2 rounded-lg bg-primary px-3.5 py-2 text-sm font-bold text-[#000] transition-colors hover:bg-primary-hover">
+          class="flex items-center gap-2 rounded-lg bg-primary px-3.5 py-2 text-sm font-bold text-[#000] transition-colors hover:bg-primary-hover">
           <Plus :size="16" /> New project
         </button>
         <button type="button" aria-label="Close" title="Close (Esc)" @click="close"
@@ -83,6 +126,11 @@ function deleteProject(id: string) {
           <X :size="18" />
         </button>
       </header>
+
+      <p v-if="message" role="status" class="shrink-0 break-all border-b px-6 py-2.5 text-xs"
+        :class="message.isError ? 'border-red-500/40 bg-red-500/10 text-red-200' : 'border-green-500/30 bg-green-500/10 text-green-200'">
+        {{ message.text }}
+      </p>
 
       <ul class="grid flex-1 auto-rows-max grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-4 overflow-y-auto p-6">
         <li v-for="project in projects" :key="project.id" :data-project-id="project.id"
@@ -109,6 +157,12 @@ function deleteProject(id: string) {
               @click="startRename(project.id, project.name)"
               class="rounded-lg p-2 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-main">
               <Pencil :size="14" />
+            </button>
+            <button type="button" :aria-label="`Export ${project.name}`" title="Export to a file" :disabled="!!busy"
+              @click="exportProject(project.id, project.name)"
+              class="rounded-lg p-2 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-main disabled:opacity-50">
+              <Loader2 v-if="busy === project.id" :size="14" class="animate-spin" />
+              <Download v-else :size="14" />
             </button>
             <button type="button" :aria-label="`Delete ${project.name}`" title="Delete" @click="deletingId = project.id"
               class="rounded-lg p-2 text-text-muted transition-colors hover:bg-red-500/15 hover:text-red-400">

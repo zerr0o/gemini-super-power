@@ -1,5 +1,5 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu } from 'electron'
-import type { OpenDialogOptions, SaveDialogOptions } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, session } from 'electron'
+import type { OpenDialogOptions } from 'electron'
 import { autoUpdater } from 'electron-updater'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
@@ -28,14 +28,6 @@ process.env.VITE_PUBLIC = VITE_DEV_SERVER_URL ? path.join(process.env.APP_ROOT, 
 let win: BrowserWindow | null
 
 type ExportFileEncoding = 'utf8' | 'base64' | 'data-url'
-
-interface SaveFilePayload {
-  title?: string
-  defaultPath?: string
-  filters?: Array<{ name: string; extensions: string[] }>
-  contents: string
-  encoding: ExportFileEncoding
-}
 
 interface SaveDirectoryFilesPayload {
   title?: string
@@ -323,25 +315,6 @@ ipcMain.handle('app-updater:install', () => {
   return true
 })
 
-ipcMain.handle('desktop:save-file', async (_event, payload: SaveFilePayload) => {
-  const browserWindow = getDialogWindow()
-  const options: SaveDialogOptions = {
-    title: payload.title,
-    defaultPath: payload.defaultPath,
-    filters: payload.filters,
-  }
-  const result = browserWindow
-    ? await dialog.showSaveDialog(browserWindow, options)
-    : await dialog.showSaveDialog(options)
-
-  if (result.canceled || !result.filePath) {
-    return null
-  }
-
-  await writeFile(result.filePath, decodeContents(payload.contents, payload.encoding))
-  return result.filePath
-})
-
 ipcMain.handle('desktop:save-directory-files', async (_event, payload: SaveDirectoryFilesPayload) => {
   const browserWindow = getDialogWindow()
   const options: OpenDialogOptions = {
@@ -398,7 +371,30 @@ app.on('second-instance', () => {
   win.focus()
 })
 
+const FILE_TYPES: Record<string, string> = {
+  gsproject: 'Gemini Super Power Project',
+  png: 'PNG Image',
+  psd: 'Photoshop Document',
+}
+
+// Exports arrive as downloads: Chromium asks where to save and streams the file to disk.
+function handleExports() {
+  session.defaultSession.on('will-download', (_event, item) => {
+    const name = item.getFilename()
+    const extension = path.extname(name).slice(1)
+    item.setSaveDialogOptions({
+      title: 'Export',
+      defaultPath: name,
+      filters: FILE_TYPES[extension] ? [{ name: FILE_TYPES[extension], extensions: [extension] }] : undefined,
+    })
+    item.once('done', (_doneEvent, state) => {
+      win?.webContents.send('desktop:download-done', { url: item.getURL(), state, path: item.getSavePath() })
+    })
+  })
+}
+
 app.whenReady().then(async () => {
+  handleExports()
   Menu.setApplicationMenu(null)
   createWindow()
   ensureAutoUpdaterConfigured()

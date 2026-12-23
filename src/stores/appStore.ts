@@ -3,6 +3,7 @@ import { ref, computed } from 'vue';
 import type { AspectRatio, Resolution, ThinkingLevel } from '../services/geminiService';
 import { get, set } from 'idb-keyval';
 import { collectBlobRefs, emptyTrash, storeBlob, trashRefs } from '../services/blobStore';
+import { packProject, unpackProject } from '../services/projectFile';
 import { thumbnailOf } from '../services/scaledImages';
 
 function createNodeId(): string {
@@ -424,6 +425,20 @@ export const useAppStore = defineStore('app', () => {
     saveToIdb();
   }
 
+  async function exportWorkspace(id: string) {
+    const ws = workspaces.value.find(w => w.id === id);
+    if (!ws) throw new Error('This project no longer exists.');
+    return packProject(await serializeWorkspaceWithBlobs(ws));
+  }
+
+  async function importWorkspace(file: Blob) {
+    const ws = normalizeWorkspace(await unpackProject(file));
+    if (workspaces.value.some(w => w.name === ws.name)) ws.name += ' (imported)';
+    workspaces.value.unshift(ws);
+    setActiveWorkspace(ws.id);
+    saveToIdb();
+  }
+
   function renameWorkspace(id: string, newName: string) {
     const ws = workspaces.value.find(w => w.id === id);
     if (ws) {
@@ -548,6 +563,8 @@ export const useAppStore = defineStore('app', () => {
     setActiveWorkspace,
     deleteWorkspace,
     renameWorkspace,
+    exportWorkspace,
+    importWorkspace,
     addNode, 
     setActiveNode, 
     setNodeLayerMask,

@@ -1,12 +1,10 @@
-import { assemblePsd, toBase64 } from '../services/psdBinaryHelpers';
+import { assemblePsd } from '../services/psdBinaryHelpers';
 import type { PsdWorkerInput } from '../services/psdBinaryHelpers';
 
-self.onmessage = (event: MessageEvent<PsdWorkerInput>) => {
+self.onmessage = ({ data }: MessageEvent<PsdWorkerInput>) => {
   try {
-    const psdBytes = assemblePsd(event.data);
-    const base64 = toBase64(psdBytes);
-    (self as unknown as Worker).postMessage({ base64, byteLength: psdBytes.byteLength });
+    self.postMessage({ file: new Blob([assemblePsd(data) as Uint8Array<ArrayBuffer>], { type: 'image/vnd.adobe.photoshop' }) });
   } catch (error) {
-    (self as unknown as Worker).postMessage({ error: error instanceof Error ? error.message : 'PSD assembly failed' });
+    self.postMessage({ error: error instanceof Error ? error.message : 'PSD assembly failed' });
   }
 };

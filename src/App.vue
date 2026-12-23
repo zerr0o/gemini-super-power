@@ -8,7 +8,8 @@ import ProjectPicker from './components/ProjectPicker.vue';
 import NodeInspector from './components/NodeInspector.vue';
 import LayerMaskWorkspace from './components/LayerMaskWorkspace.vue';
 import { useAppStore } from './stores/appStore';
-import { canvasToDataUrl } from './services/layerRendering';
+import { isCancelled, saveFile } from './services/fileSaver';
+import { canvasToBlob } from './services/layerRendering';
 import { buildBranchLayerStack, renderStack, buildBranchPsdExport, buildLayerExportBundle, saveBranchPsdExport, saveLayerExportBundle } from './services/layerExport';
 
 type AppTab = 'generation' | 'history' | 'tools' | 'masks' | 'settings';
@@ -118,15 +119,6 @@ function buildQuickExportFileName() {
    return `${workspaceName}-${promptName}.png`;
 }
 
-function triggerBrowserDownload(fileName: string, dataUrl: string) {
-   const link = document.createElement('a');
-   link.href = dataUrl;
-   link.download = fileName;
-   document.body.appendChild(link);
-   link.click();
-   document.body.removeChild(link);
-}
-
 async function exportActiveNodePng() {
    const node = activeImageNode.value;
    if (!node) return;
@@ -136,28 +128,10 @@ async function exportActiveNodePng() {
 
    try {
       const stack = await buildBranchLayerStack(store.nodes, store.activeNodeId, store.activeWorkspace?.name || 'workspace');
-      const dataUrl = await canvasToDataUrl(await renderStack(stack));
-
-      const savedPath = await window.ipcRenderer?.invoke('desktop:save-file', {
-         title: 'Export Current PNG',
-         defaultPath: fileName,
-         filters: [{ name: 'PNG Image', extensions: ['png'] }],
-         contents: dataUrl,
-         encoding: 'data-url',
-      });
-
-      if (!savedPath && !window.ipcRenderer) {
-         triggerBrowserDownload(fileName, dataUrl);
-      }
-
-      if (savedPath === null) {
-         quickExportState.value = 'idle';
-         return;
-      }
-
+      await saveFile(fileName, await canvasToBlob(await renderStack(stack)));
       quickExportState.value = 'saved';
-   } catch {
-      quickExportState.value = 'error';
+   } catch (error) {
+      quickExportState.value = isCancelled(error) ? 'idle' : 'error';
    }
 
    if (quickExportResetTimer) {
@@ -179,8 +153,8 @@ async function exportPsd() {
       const psd = await buildBranchPsdExport(store.nodes, store.activeNodeId, store.activeWorkspace?.name || 'workspace');
       await saveBranchPsdExport(psd);
       psdExportState.value = 'saved';
-   } catch {
-      psdExportState.value = 'error';
+   } catch (error) {
+      psdExportState.value = isCancelled(error) ? 'idle' : 'error';
    }
    setTimeout(() => { psdExportState.value = 'idle'; }, 1800);
 }
@@ -192,8 +166,8 @@ async function exportLayerPackage() {
       const bundle = await buildLayerExportBundle(store.nodes, store.activeNodeId, store.activeWorkspace?.name || 'workspace');
       await saveLayerExportBundle(bundle);
       layerExportState.value = 'saved';
-   } catch {
-      layerExportState.value = 'error';
+   } catch (error) {
+      layerExportState.value = isCancelled(error) ? 'idle' : 'error';
    }
    setTimeout(() => { layerExportState.value = 'idle'; }, 1800);
 }
