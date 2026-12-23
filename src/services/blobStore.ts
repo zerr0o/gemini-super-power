@@ -42,6 +42,14 @@ export async function resolveBlob(value: string): Promise<string> {
   });
 }
 
+// Bytes of a loaded value, read from disk when they were saved instead of decoding the data URL.
+export async function storedBlob(trackKey: string, source: string): Promise<Blob> {
+  const stored = storedRefs.get(trackKey);
+  if (stored?.source instanceof Blob) return stored.source;
+  const saved = stored?.source === source ? await get<Blob>(stored.ref.slice(BLOB_PREFIX.length), blobIdb) : undefined;
+  return saved ?? (await fetch(source)).blob();
+}
+
 export async function resolveBlobSafe(value: string | null | undefined): Promise<string> {
   if (!value) return '';
   if (!isBlobRef(value)) return value;
@@ -75,10 +83,16 @@ export function collectBlobRefs(value: unknown, refs = new Set<string>()): Set<s
   return refs;
 }
 
+// Values that were never loaded are not tracked, so a deleted project must hand over its refs.
+export function discardBlobRefs(refs: Iterable<string>) {
+  for (const ref of refs) replacedRefs.add(ref);
+}
+
 // Call only after metadata using `liveRefs` is saved. Deletes the blobs of replaced or removed values.
 export async function releaseUnusedBlobs(liveRefs: Set<string>): Promise<void> {
   const unused = [...replacedRefs].filter(ref => !liveRefs.has(ref));
-  replacedRefs.clear();
+  // A ref still in the saved metadata may be freed by the next save.
+  for (const ref of unused) replacedRefs.delete(ref);
   for (const { ref } of storedRefs.values()) {
     if (!liveRefs.has(ref)) unused.push(ref);
   }

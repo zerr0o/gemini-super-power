@@ -4,6 +4,7 @@ import { Check, Plus, Star, X as XIcon } from 'lucide-vue-next';
 
 import { ASPECT_RATIO_VALUES, findClosestRatio } from '../services/geminiService';
 import type { AspectRatio } from '../services/geminiService';
+import { fadeInsets, paintFadePreview } from '../services/autoMask';
 import type { LayerMaskPayload } from '../stores/appStore';
 import { canvasToDataUrl, createAlphaMaskCanvas, createMaskCanvas, loadCachedImage, renderLayerComposite, updateAlphaMaskRegion } from '../services/layerRendering';
 
@@ -28,6 +29,8 @@ const props = withDefaults(defineProps<{
   maskBrushMode?: 'hide' | 'reveal';
   maskViewEnabled?: boolean;
   maskBorderVisible?: boolean;
+  /** Share of the zone faded on each side. 0 turns the automatic mask off. */
+  fadeRatio?: number;
 }>(), {
   previewSrc: null,
   overlaySrc: null,
@@ -44,6 +47,7 @@ const props = withDefaults(defineProps<{
   maskBrushMode: 'hide',
   maskViewEnabled: false,
   maskBorderVisible: false,
+  fadeRatio: 0,
 });
 
 export interface CropData {
@@ -1167,6 +1171,25 @@ function handleWheel(e: WheelEvent) {
   setZoom(Number(nextZoom.toFixed(2)), anchor);
 }
 
+const OUTSIDE_DIMMING = 0.6;
+const fadeCanvas = ref<HTMLCanvasElement | null>(null);
+const selectionFade = computed(() => {
+  const box = renderBox.value;
+  const zone = boxMetrics.value;
+  if (!props.fadeRatio || !box || zone.w < 1 || zone.h < 1) return null;
+  const insets = fadeInsets(zone, box.w, box.h, props.fadeRatio);
+  return Object.values(insets).some(inset => inset > 0) ? insets : null;
+});
+const sharpZoneStyle = computed(() => {
+  const insets = selectionFade.value;
+  if (!insets) return {};
+  const percent = (value: number) => `${value * 100}%`;
+  return { left: percent(insets.left), top: percent(insets.top), right: percent(insets.right), bottom: percent(insets.bottom) };
+});
+watch([fadeCanvas, selectionFade], ([canvas, insets]) => {
+  if (canvas && insets) paintFadePreview(canvas, insets, OUTSIDE_DIMMING);
+}, { flush: 'post' });
+
 async function finalizeCrop(action: CropConfirmAction = 'replace-primary') {
   const box = renderBox.value;
   if (!imageRef.value || !box) return;
@@ -1448,8 +1471,13 @@ defineExpose({
         <div
           v-if="!props.maskEditEnabled && boxMetrics.w > 0"
           class="absolute border-2 border-primary z-20 cursor-move"
-          :style="{ left: boxMetrics.x + 'px', top: boxMetrics.y + 'px', width: boxMetrics.w + 'px', height: boxMetrics.h + 'px', boxShadow: '0 0 0 9999px rgba(0,0,0,0.6)' }"
+          :style="{ left: boxMetrics.x + 'px', top: boxMetrics.y + 'px', width: boxMetrics.w + 'px', height: boxMetrics.h + 'px', boxShadow: `0 0 0 9999px rgba(0,0,0,${OUTSIDE_DIMMING})` }"
           @mousedown.stop="startDrag">
+          <template v-if="selectionFade">
+            <canvas ref="fadeCanvas" width="128" height="128" class="pointer-events-none absolute inset-0 size-full"></canvas>
+            <div data-sharp-zone :style="sharpZoneStyle"
+              class="pointer-events-none absolute border-2 border-dashed border-white shadow-[0_0_0_1px_rgba(0,0,0,0.35),inset_0_0_0_1px_rgba(0,0,0,0.35)]"></div>
+          </template>
 
           <div class="absolute -top-1.5 -left-1.5 w-3 h-3 bg-white border border-black cursor-nwse-resize rounded-full pointer-events-auto" @mousedown.stop="startResize('nw', $event)"></div>
           <div class="absolute -top-1.5 -right-1.5 w-3 h-3 bg-white border border-black cursor-nesw-resize rounded-full pointer-events-auto" @mousedown.stop="startResize('ne', $event)"></div>

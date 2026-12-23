@@ -45,7 +45,6 @@ Electron desktop app for iterative Gemini AI image generation with branching his
 | `app-updater:get-state` | renderer→main | Get auto-update status |
 | `app-updater:check` | renderer→main | Trigger update check |
 | `app-updater:install` | renderer→main | Install downloaded update |
-| `gemini:interaction` | renderer→main | Google Interactions API calls (background generation), blocked by CORS in the renderer |
 
 ### State Management (`src/stores/appStore.ts`)
 
@@ -70,14 +69,18 @@ Two-tier IndexedDB strategy to keep metadata compact:
 | `src/components/CanvasSelection.vue` | Canvas mask painting with brush controls (~1450 lines) |
 | `src/components/HistoryGraph.vue` | Node tree graph visualization |
 | `src/components/NodeInspector.vue` | Node metadata inspector |
+| `src/components/ProjectPicker.vue` | Project dialog: thumbnails, open, create, rename, delete |
 | `src/components/LayerMaskStudio.vue` | Branch-wide mask editing workspace |
 | `src/services/geminiService.ts` | Gemini API calls, dynamic model list, reference size limits before upload |
+| `src/services/autoMask.ts` | Fade mask for a drawn zone, shared by the on-canvas preview |
+| `src/services/scaledImages.ts` | Small display copies of originals, made in a worker (`ScaledImage.vue`) |
 | `src/services/layerPreviews.ts` | Cached display previews of the branch (never an export source) |
 | `src/services/layerExport.ts` | Export logic: PNG, layer package (folder + manifest), PSD |
 | `src/services/layerRendering.ts` | Canvas compositing, mask application, image LRU cache (60 items) |
 | `src/services/psdBinaryHelpers.ts` | PSD binary format construction |
 | `src/workers/psdAssembler.worker.ts` | Off-thread PSD assembly |
 | `src/workers/preview.worker.ts` | Off-thread layer preview compositing |
+| `src/workers/scale.worker.ts` | Off-thread scaling for `ScaledImage.vue` |
 
 ### UI Tabs (in `src/App.vue`)
 

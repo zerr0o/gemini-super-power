@@ -93,7 +93,6 @@ export interface GenerationParams {
   referenceImages?: string[]; // base64 arrays
   useSearchGrounding?: boolean;
   thinkingLevel?: ThinkingLevel;
-  background?: boolean;
 }
 
 // Google's image guide limits inline requests to 20 MB, and a cropped 8K photo is a PNG of about 90 MB.
@@ -175,61 +174,6 @@ export async function compressReference({ source, to, maxChars }: ReferencePlan)
   }
 }
 
-interface Interaction {
-  id?: string;
-  status?: string;
-  error?: { message?: string };
-  errors?: { message?: string; code?: string }[];
-  steps?: { type: string; content?: { type: string; mime_type?: string; data?: string }[] }[];
-}
-
-// Background execution requires server-side storage. Only use it after explicit opt-in.
-async function generateInBackground(params: GenerationParams, images: { mimeType: string; data: string }[]) {
-  const request = (body: string | null, id?: string): Promise<{ status: number; data: Interaction | null }> =>
-    window.ipcRenderer.invoke('gemini:interaction', params.apiKey.trim(), body, id);
-  // POST exactly once: a disconnected request may already have been accepted.
-  const response = await request(JSON.stringify({
-    model: params.model,
-    background: true,
-    store: true,
-    input: [
-      { type: 'text', text: params.prompt },
-      ...images.map(({ mimeType, data }) => ({ type: 'image', mime_type: mimeType, data })),
-    ],
-    response_format: { type: 'image', aspect_ratio: params.aspectRatio, image_size: params.resolution },
-    generation_config: { thinking_level: params.thinkingLevel?.toLowerCase() },
-    tools: params.useSearchGrounding ? [{ type: 'google_search' }] : undefined,
-  })).catch(() => {
-    throw new Error('Could not confirm submission to Google. Check your connection and Google AI Studio before retrying.');
-  });
-  if (response.status < 200 || response.status >= 300 || !response.data) {
-    throw new Error(`Google background request (HTTP ${response.status}): ${response.data?.error?.message || 'Invalid response.'}`);
-  }
-  let job: Interaction = response.data;
-  const id = job.id;
-  const deadline = Date.now() + 15 * 60_000;
-  while (job.status === 'in_progress' || job.status === 'queued') {
-    if (!id) throw new Error('Google returned no background interaction ID.');
-    if (Date.now() >= deadline) throw new Error(`Stopped waiting for Google. Interaction ${id} may still be running.`);
-    await new Promise(resolve => setTimeout(resolve, 4000));
-    const poll = await request(null, id).catch(() => null);
-    // Only retry status reads, never image generation.
-    if (!poll || [502, 503, 504].includes(poll.status)) continue;
-    if (poll.status !== 200 || !poll.data) throw new Error(`Unable to check Google interaction ${id} (HTTP ${poll.status}).`);
-    job = poll.data;
-  }
-  if (job.status !== 'completed') {
-    const error = job.errors?.[0] ?? job.error;
-    throw new Error(`Google background generation ${job.status || 'failed'}: ${error?.message || 'No result returned.'}`);
-  }
-  for (const step of job.steps ?? []) {
-    if (step.type !== 'model_output') continue;
-    const image = step.content?.find(part => part.type === 'image' && part.data);
-    if (image) return `data:${image.mime_type || 'image/png'};base64,${image.data}`;
-  }
-  throw new Error('Google completed the interaction without an image.');
-}
-
 export async function generateImage(params: GenerationParams): Promise<string> {
   if (!params.apiKey) {
     throw new Error("API Key is missing. Please configure it in Settings.");
@@ -243,7 +187,6 @@ export async function generateImage(params: GenerationParams): Promise<string> {
     const prefix = /^data:(image\/[\w.+-]+);base64,/i.exec(source);
     return { mimeType: prefix?.[1] || 'image/png', data: source.slice(prefix?.[0].length || 0) };
   });
-  if (params.background) return generateInBackground(params, images);
   const contents = [{ text: params.prompt }, ...images.map(inlineData => ({ inlineData }))];
 
   const started = performance.now();
@@ -264,8 +207,7 @@ export async function generateImage(params: GenerationParams): Promise<string> {
     }
   }).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
-    const advice = params.model === 'gemini-nano-banana-3' && isHighResolution(params.resolution)
-      ? 'Try Background generation under Resolution.' : 'Try again later.';
+    const advice = 'Try again later or choose a lower resolution.';
     if ((error as { status?: number })?.status === 504 || /DEADLINE_EXCEEDED|deadline expired/i.test(message)) {
       const seconds = Math.round((performance.now() - started) / 1000);
       throw new Error(`Google timed out (504) after ${seconds}s (${params.model}, ${params.resolution}). ${advice}`);

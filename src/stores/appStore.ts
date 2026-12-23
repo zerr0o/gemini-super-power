@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia';
 import { ref, computed, toRaw } from 'vue';
 import { get, set } from 'idb-keyval';
-import { isBlobRef, storeBlob, resolveBlob, trackExistingRef, collectBlobRefs, releaseUnusedBlobs } from '../services/blobStore';
+import { isBlobRef, storeBlob, resolveBlob, trackExistingRef, collectBlobRefs, discardBlobRefs, releaseUnusedBlobs } from '../services/blobStore';
 
 function createNodeId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -198,6 +198,7 @@ export const useAppStore = defineStore('app', () => {
   let _saveTimer: ReturnType<typeof setTimeout> | null = null;
   let _saveInFlight = false;
   let _savePending = false;
+  const isSaveFailing = ref(false);
 
   async function serializeImageNodeWithBlobs(node: ImageNode): Promise<ImageNode> {
     const nodeId = node.id;
@@ -227,13 +228,12 @@ export const useAppStore = defineStore('app', () => {
 
     const referenceSnapshots = await Promise.all(
       (node.referenceSnapshots ?? []).map(async (ref, i) => {
-        if (ref.kind === 'implicit-node' && ref.sourceNodeId) {
-          return { ...ref, dataUrl: '' };
+        // A spread keeps nested reactive proxies, and IndexedDB refuses the whole save because of one.
+        const serialized = serializeReferenceImage(ref);
+        if (serialized.dataUrl.length > 50000) {
+          serialized.dataUrl = await storeBlob(`${nodeId}:ref:${i}`, serialized.dataUrl);
         }
-        if (ref.dataUrl && ref.dataUrl.length > 50000) {
-          return { ...ref, dataUrl: await storeBlob(`${nodeId}:ref:${i}`, ref.dataUrl) };
-        }
-        return { ...ref };
+        return serialized;
       })
     );
 
@@ -293,9 +293,11 @@ export const useAppStore = defineStore('app', () => {
           ? { ...toRaw(workspace) } : serializeWorkspaceWithBlobs(workspace))
       );
       await set('boldbrush_workspaces', rawData);
+      isSaveFailing.value = false;
       await releaseUnusedBlobs(collectBlobRefs(rawData));
     } catch (e) {
       console.error("Failed to save workspaces to idb:", e);
+      isSaveFailing.value = true;
     } finally {
       _saveInFlight = false;
       if (_savePending) {
@@ -428,7 +430,8 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function deleteWorkspace(id: string) {
-    unopened.delete(id);
+    const deleted = workspaces.value.find(w => w.id === id);
+    if (unopened.delete(id)) discardBlobRefs(collectBlobRefs(toRaw(deleted)));
     workspaces.value = workspaces.value.filter(w => w.id !== id);
     if (workspaces.value.length === 0) {
       createWorkspace('Session 002');
@@ -557,7 +560,8 @@ export const useAppStore = defineStore('app', () => {
     activeNodeId, 
     referenceImages, 
     apiKey, 
-    isHydrated, 
+    isHydrated,
+    isSaveFailing,
     setApiKey,
     createWorkspace,
     setActiveWorkspace,

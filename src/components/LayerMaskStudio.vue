@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Eye, EyeOff, Layers, RotateCcw } from 'lucide-vue-next';
 import { useAppStore } from '../stores/appStore';
 import type { BranchLayerStack } from '../services/layerExport';
+import ScaledImage from './ScaledImage.vue';
 import { canvasToDataUrl, createAlphaMaskCanvas, createMaskCanvas, loadCachedImage } from '../services/layerRendering';
 
 const props = defineProps<{
@@ -457,7 +458,7 @@ onBeforeUnmount(() => {
             {{ index + 1 }}
           </span>
           <div class="relative shrink-0 w-12 h-12 rounded-lg overflow-hidden border border-border bg-black">
-            <img :src="layer.sourceDataUrl" class="w-full h-full object-contain" draggable="false" />
+            <ScaledImage :source="layer.sourceDataUrl" :track-key="`${layer.nodeId}:${layer.kind === 'patch' ? 'gemini' : 'blob'}`" class="w-full h-full object-contain" draggable="false" />
             <span
               v-if="store.nodes.find(node => node.id === layer.nodeId)?.layerMask"
               class="absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-primary shadow-[0_0_10px_rgba(250,204,21,0.5)]">

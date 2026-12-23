@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, nextTick, computed, watch, onMounted, onBeforeUnmount } from 'vue';
 import { Brush, ChevronDown, ChevronUp, Eye, EyeOff, Type, Search, Loader2, Info, RotateCcw, Undo2, X, Upload, Image as ImageIcon, Star, TriangleAlert } from 'lucide-vue-next';
+import ScaledImage from '../components/ScaledImage.vue';
 import CanvasSelection, {
   type CropConfirmAction,
   type CropData,
@@ -14,7 +15,8 @@ import type { GenerationParams, ReferencePlan, AspectRatio, Resolution, Generati
 import { getImageDimensionsFromDataUrl, resolveNodeFinalImageSize } from '../services/imageDimensions';
 import { buildBranchLayerStack, buildNodeLineage, type BranchLayerStack } from '../services/layerExport';
 import { useLayerPreviews, fullSizeSource } from '../services/layerPreviews';
-import { canvasToDataUrl, loadCachedImage, renderLayerComposite } from '../services/layerRendering';
+import { createFadeMask } from '../services/autoMask';
+import { canvasToDataUrl, createMaskedLayerCanvas, loadCachedImage, renderLayerComposite } from '../services/layerRendering';
 import { buildPixelDensitySummary } from '../services/pixelDensity';
 
 const props = withDefaults(defineProps<{
@@ -28,8 +30,35 @@ const props = withDefaults(defineProps<{
 const store = useAppStore();
 
 const prompt = ref('');
-const models = ref(DEFAULT_MODELS);
-const model = ref<GenerationModel>(DEFAULT_MODELS[0].id);
+const SAVED_MODEL_KEY = 'gemini_image_model';
+
+// Saved with its label, so a model known only from the API list can be shown before the list loads.
+function readSavedModel(): typeof DEFAULT_MODELS[number] | null {
+  try {
+    const saved = JSON.parse(localStorage.getItem(SAVED_MODEL_KEY) ?? 'null');
+    return typeof saved?.id === 'string' && typeof saved.label === 'string' ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+function offlineModels() {
+  const saved = readSavedModel();
+  return saved && !DEFAULT_MODELS.some(entry => entry.id === saved.id) ? [...DEFAULT_MODELS, saved] : DEFAULT_MODELS;
+}
+
+const models = ref(offlineModels());
+const model = ref<GenerationModel>(readSavedModel()?.id ?? DEFAULT_MODELS[0].id);
+
+// Only a choice made by the user is saved. A model missing from one refresh must not replace it.
+function rememberModel() {
+  const entry = models.value.find(candidate => candidate.id === model.value);
+  if (entry) localStorage.setItem(SAVED_MODEL_KEY, JSON.stringify(entry));
+}
+
+function ensureListedModel() {
+  if (!models.value.some(entry => entry.id === model.value)) model.value = models.value[0].id;
+}
 const thinkingLevels = computed(() => getThinkingLevels(model.value));
 const loadingModels = ref(false);
 const modelWarning = ref('');
@@ -37,12 +66,10 @@ const refreshModels = ref(0);
 
 watch([() => store.apiKey.trim(), refreshModels], ([key], previous, onCleanup) => {
   modelWarning.value = '';
-  if (key !== previous[0]) models.value = DEFAULT_MODELS;
+  if (key !== previous[0]) models.value = offlineModels();
+  ensureListedModel();
   loadingModels.value = !!key;
-  if (!key) {
-    model.value = DEFAULT_MODELS[0].id;
-    return;
-  }
+  if (!key) return;
   let cancelled = false;
   const timer = setTimeout(async () => {
     try {
@@ -55,7 +82,7 @@ watch([() => store.apiKey.trim(), refreshModels], ([key], previous, onCleanup) =
     } finally {
       if (!cancelled) {
         loadingModels.value = false;
-        if (!models.value.some(m => m.id === model.value)) model.value = models.value[0].id;
+        ensureListedModel();
       }
     }
   }, 500);
@@ -65,7 +92,15 @@ const isAutoRatio = ref(true);
 const aspectRatio = ref<AspectRatio>('16:9');
 const resolution = ref<Resolution>('2K');
 const isAutoResolution = ref(true);
-const backgroundGeneration = ref(false);
+const FADE_MIN = 5;
+const FADE_MAX = 45;
+const isAutoMaskEnabled = ref(localStorage.getItem('auto_mask_enabled') === 'true');
+const autoMaskFade = ref(clampIndex(Number(localStorage.getItem('auto_mask_fade')) || 20, FADE_MIN, FADE_MAX));
+const autoMaskRatio = computed(() => isAutoMaskEnabled.value ? autoMaskFade.value / 100 : 0);
+watch([isAutoMaskEnabled, autoMaskFade], ([enabled, fade]) => {
+  localStorage.setItem('auto_mask_enabled', String(enabled));
+  localStorage.setItem('auto_mask_fade', String(fade));
+});
 const isGenerating = ref(false);
 const errorMsg = ref('');
 const variationCount = ref(1);
@@ -84,6 +119,10 @@ const ALL_RESOLUTION_STEPS: { label: string; value: Resolution; px: number; flas
 const branchLayerStack = ref<BranchLayerStack | null>(null);
 const previews = useLayerPreviews(() => store.activeNodeId);
 const activeSidebarTab = ref<'prompt' | 'mask'>('prompt');
+const SIDEBAR_TABS = [
+  { id: 'prompt', label: 'Prompt Engine', shortcut: 'P', icon: Type },
+  { id: 'mask', label: 'Layer Mask', shortcut: 'L', icon: Brush },
+] as const;
 const isMaskEditorEnabled = ref(false);
 const selectedMaskLayerNodeId = ref<string | null>(null);
 const maskBrushMode = ref<'hide' | 'reveal'>('hide');
@@ -219,7 +258,7 @@ const previewLineageLabel = computed(() => {
 
   let label: string;
   if (previewPathNodes.value.length === 1) {
-    label = 'Root';
+    label = 'Original';
   } else if (previewNode.id === activeImageNode.value?.id) {
     label = 'Current';
   } else {
@@ -228,6 +267,21 @@ const previewLineageLabel = computed(() => {
 
   const siblings = previewSiblingInfo.value;
   return siblings ? `Var ${siblings.index}/${siblings.total} · ${label}` : label;
+});
+
+// Every image generated below a node, at any depth.
+const subImageCounts = computed(() => {
+  const counts = new Map<string, number>();
+  const count = (id: string): number => {
+    let total = counts.get(id);
+    if (total === undefined) {
+      total = siblingsOfParent(id).reduce((sum, child) => sum + 1 + count(child.id), 0);
+      counts.set(id, total);
+    }
+    return total;
+  };
+  for (const node of store.nodes) count(node.id);
+  return counts;
 });
 
 const previewTileCount = computed(() =>
@@ -491,11 +545,24 @@ function removePrimaryReference() {
   selectionNaturalH.value = 0;
 }
 
+// Going down returns to the version last visited, not always to the first variation.
+const lastVisitedChild = new Map<string, string>();
+function rememberPath(path: ImageNode[]) {
+  for (const node of path) if (node.parentId) lastVisitedChild.set(node.parentId, node.id);
+}
+watch(activeLineageNodes, rememberPath, { immediate: true });
+watch(previewPathNodes, rememberPath);
+
+function nextStep(node: ImageNode): ImageNode | undefined {
+  const children = siblingsOfParent(node.id);
+  return children.find(child => child.id === lastVisitedChild.get(node.id)) ?? children[0];
+}
+
 function startLineagePreview() {
   const path = activeLineageNodes.value;
   if (path.length === 0) return;
-  // Open one step up from the current node; at the root, preview the root.
-  const target = path.length > 1 ? path[path.length - 2] : path[0];
+  // Open one step up from the current node. The original has no step above, so open the next one down.
+  const target = path.length > 1 ? path[path.length - 2] : nextStep(path[0]) ?? path[0];
   previewedNodeId.value = target.id;
   isShowingParentPreview.value = true;
 }
@@ -512,10 +579,8 @@ function movePreviewVertical(direction: -1 | 1) {
     return;
   }
 
-  const children = siblingsOfParent(node.id);
-  if (children.length > 0) {
-    previewedNodeId.value = children[0].id;
-  }
+  const next = nextStep(node);
+  if (next) previewedNodeId.value = next.id;
 }
 
 function movePreviewHorizontal(direction: -1 | 1) {
@@ -623,13 +688,6 @@ const displayedResolution = computed<Resolution>(() => {
   const longestSide = area ? Math.max(area.width, area.height) : 0;
   if (longestSide < 1) return normalizeResolutionForModel(resolution.value, model.value);
   return autoResolutionFromPx(longestSide, model.value);
-});
-
-const canGenerateInBackground = computed(() =>
-  model.value === 'gemini-nano-banana-3' && isHighResolution(displayedResolution.value)
-);
-watch(canGenerateInBackground, enabled => {
-  if (!enabled) backgroundGeneration.value = false;
 });
 
 watch(model, (nextModel) => {
@@ -765,7 +823,7 @@ function handleCrop(data: CropData, action: CropConfirmAction = 'replace-primary
   store.setPrimaryReferenceImage({ ...cropReference, crop: buildModificationBox(data) });
 }
 
-async function compositeImage(baseImg64: string, overlayImg64: string, crop: ModificationBox): Promise<string> {
+async function compositeImage(baseImg64: string, overlayImg64: string, crop: ModificationBox, mask: LayerMaskPayload | null): Promise<string> {
   const canvas = document.createElement('canvas');
   canvas.width = crop.originalWidth;
   canvas.height = crop.originalHeight;
@@ -774,7 +832,7 @@ async function compositeImage(baseImg64: string, overlayImg64: string, crop: Mod
 
   const [baseImg, overlayImg] = await Promise.all([
     loadCachedImage(baseImg64),
-    loadCachedImage(overlayImg64),
+    mask ? createMaskedLayerCanvas(overlayImg64, crop.w, crop.h, mask) : loadCachedImage(overlayImg64),
   ]);
 
   ctx.drawImage(baseImg, 0, 0);
@@ -875,7 +933,6 @@ async function generateVariations() {
     model: model.value,
     aspectRatio: safeAspectRatio,
     resolution: effectiveResolution,
-    background: backgroundGeneration.value && canGenerateInBackground.value && isHighResolution(effectiveResolution),
     referenceImages: generationReferences.map(reference => reference.dataUrl),
     useSearchGrounding: useSearchGrounding.value,
     thinkingLevel: thinkingLevels.value.length ? thinkingLevel.value : undefined,
@@ -886,6 +943,9 @@ async function generateVariations() {
   const generationCropData = activeCropData.value;
   const generationBaseNodeBlob = generationBaseImage;
   const generationPrompt = prompt.value;
+  const generationMask = generationCropData && autoMaskRatio.value
+    ? createFadeMask(generationCropData, generationCropData.originalWidth, generationCropData.originalHeight, autoMaskRatio.value)
+    : null;
 
   const total = Math.max(1, variationCount.value);
   errorMsg.value = '';
@@ -921,7 +981,7 @@ async function generateVariations() {
     let finalImageSize = generatedImageSize;
 
     if (generationCropData && generationBaseNodeBlob) {
-      finalBase64 = await compositeImage(generationBaseNodeBlob, resultBase64, generationCropData);
+      finalBase64 = await compositeImage(generationBaseNodeBlob, resultBase64, generationCropData, generationMask);
       finalImageSize = {
         width: generationCropData.originalWidth,
         height: generationCropData.originalHeight,
@@ -938,6 +998,7 @@ async function generateVariations() {
       createdAt: Date.now(),
       sourceUri: null,
       modificationBox: buildModificationBox(generationCropData),
+      layerMask: generationMask,
       referenceSnapshots: generationReferences,
       geminiResultBase64: resultBase64,
       generatedImageSize,
@@ -1076,7 +1137,7 @@ function canUseParentShortcut(target: EventTarget | null) {
     && !props.isShortcutSuspended
     && !isGenerating.value
     && !isTypingTarget(target)
-    && activeLineageNodes.value.length > 1;
+    && store.nodes.length > 1;
 }
 
 function handleGlobalKeyDown(e: KeyboardEvent) {
@@ -1353,7 +1414,7 @@ watch(() => store.activeNodeId, () => {
                     v-for="tileId in row.ids"
                     :key="tileId"
                     :data-step-id="tileId"
-                    class="shrink-0 rounded-lg border p-0.5 transition-all duration-150 ease-out"
+                    class="relative shrink-0 rounded-lg border p-0.5 transition-all duration-150 ease-out"
                     :class="tileId === row.selectedId
                       ? 'border-primary bg-primary/10 shadow-[0_0_14px_rgba(250,204,21,0.28)]'
                       : tileId === activeImageNode?.id
@@ -1368,6 +1429,9 @@ watch(() => store.activeNodeId, () => {
                       class="h-12 w-[74px] rounded-md object-cover"
                       draggable="false" />
                     <div v-else class="h-12 w-[74px] rounded-md bg-black"></div>
+                    <span data-sub-images title="Images generated below this one"
+                      class="absolute bottom-1 right-1 min-w-4 rounded-full bg-black/80 px-1 text-center text-[10px] font-semibold leading-4 tabular-nums"
+                      :class="subImageCounts.get(tileId) ? 'text-primary' : 'text-white/60'">{{ subImageCounts.get(tileId) }}</span>
                   </button>
                 </div>
               </div>
@@ -1397,6 +1461,7 @@ watch(() => store.activeNodeId, () => {
             :mask-brush-mode="maskBrushMode"
             :mask-view-enabled="isMaskViewEnabled"
             :mask-border-visible="isMaskBorderVisible"
+            :fade-ratio="autoMaskRatio"
             @cropped="handleCrop"
             @mask-updated="handleMaskUpdated"
             @mask-state-change="handleMaskStateChange"
@@ -1496,39 +1561,21 @@ watch(() => store.activeNodeId, () => {
         class="float-right font-bold ml-2 cursor-pointer text-red-100 hover:text-white">&times;</button>
     </div>
 
-    <div class="px-4 pt-4 border-b border-border bg-background/35">
-      <div
-        role="tablist"
-        aria-label="Generation sidebar sections"
-        class="flex items-end gap-1.5">
-        <button
-          role="tab"
-          :aria-selected="activeSidebarTab === 'prompt'"
-          class="rounded-t-xl border border-b-0 px-4 py-2.5 text-sm font-medium transition-colors flex items-center justify-center gap-2 -mb-px"
-          :class="activeSidebarTab === 'prompt'
-            ? 'bg-surface border-border text-textMain shadow-[0_-1px_0_rgba(250,204,21,0.22)_inset]'
-            : 'border-transparent text-textMuted hover:text-primary hover:bg-surfaceHover/40'"
-          @click="setSidebarTab('prompt')"
-          title="Prompt Engine (P)">
-          <Type :size="15" :class="activeSidebarTab === 'prompt' ? 'text-primary' : ''" />
-          Prompt Engine
-          <kbd class="px-1.5 py-0.5 rounded bg-background/60 border border-border/50 text-[10px] text-textMuted font-normal">P</kbd>
-        </button>
-        <button
-          role="tab"
-          :aria-selected="activeSidebarTab === 'mask'"
-          class="rounded-t-xl border border-b-0 px-4 py-2.5 text-sm font-medium transition-colors flex items-center justify-center gap-2 -mb-px disabled:opacity-40 disabled:cursor-not-allowed"
-          :class="activeSidebarTab === 'mask'
-            ? 'bg-surface border-border text-textMain shadow-[0_-1px_0_rgba(250,204,21,0.22)_inset]'
-            : 'border-transparent text-textMuted hover:text-primary hover:bg-surfaceHover/40'"
-          :disabled="!canEditMasks"
-          @click="setSidebarTab('mask')"
-          title="Layer Mask (L)">
-          <Brush :size="15" :class="activeSidebarTab === 'mask' ? 'text-primary' : ''" />
-          Layer Mask
-          <kbd class="px-1.5 py-0.5 rounded bg-background/60 border border-border/50 text-[10px] text-textMuted font-normal">L</kbd>
-        </button>
-      </div>
+    <div role="tablist" aria-label="Generation sidebar sections"
+      class="grid h-9 shrink-0 grid-cols-2 border-b border-border bg-background/60">
+      <button v-for="tab in SIDEBAR_TABS" :key="tab.id" role="tab"
+        :aria-selected="activeSidebarTab === tab.id"
+        :disabled="tab.id === 'mask' && !canEditMasks"
+        :title="`${tab.label} (${tab.shortcut})`"
+        class="relative flex items-center justify-center gap-1.5 whitespace-nowrap text-xs font-medium transition-colors after:absolute after:inset-x-0 after:-bottom-px after:h-0.5 after:transition-colors disabled:cursor-not-allowed disabled:opacity-40"
+        :class="activeSidebarTab === tab.id
+          ? 'bg-surface text-text-main after:bg-primary'
+          : 'text-text-muted hover:text-text-main after:bg-transparent'"
+        @click="setSidebarTab(tab.id)">
+        <component :is="tab.icon" :size="13" :class="{ 'text-primary': activeSidebarTab === tab.id }" />
+        {{ tab.label }}
+        <kbd class="ml-0.5 font-sans text-[10px] font-normal text-text-muted/70">{{ tab.shortcut }}</kbd>
+      </button>
     </div>
 
     <div class="p-4 flex flex-col gap-4 flex-1 overflow-y-auto">
@@ -1541,7 +1588,7 @@ watch(() => store.activeNodeId, () => {
             <RotateCcw :size="14" :class="{ 'animate-spin': loadingModels }" />
           </button>
         </div>
-        <select id="image-model" v-model="model" :title="model"
+        <select id="image-model" v-model="model" :title="model" @change="rememberModel"
           class="w-full bg-background border border-border rounded p-2 text-sm focus:outline-none focus:border-primary">
           <option v-for="entry in models" :key="entry.id" :value="entry.id">{{ entry.label }}</option>
         </select>
@@ -1578,16 +1625,22 @@ watch(() => store.activeNodeId, () => {
             class="bg-background border border-border rounded py-1 text-xs transition-colors"
             :class="{ 'border-primary text-primary': displayedResolution === step.value && !isAutoResolution, 'text-primary/40': displayedResolution === step.value && isAutoResolution }">{{ step.label }}</button>
         </div>
-        <label class="flex items-start gap-2 rounded-lg border p-2 text-xs text-textMuted"
-          :class="canGenerateInBackground ? 'cursor-pointer border-primary/40 bg-primary/5' : 'border-border'">
-          <input id="background-generation" v-model="backgroundGeneration" type="checkbox"
-            :disabled="!canGenerateInBackground || isGenerating" class="mt-0.5 size-4 shrink-0 accent-primary" />
+      </div>
+
+      <div v-show="activeSidebarTab === 'prompt'" class="flex flex-col gap-2.5 rounded-lg border p-2 text-xs transition-colors"
+        :class="isAutoMaskEnabled ? 'border-primary/40 bg-primary/5' : 'border-border'">
+        <label class="flex cursor-pointer items-start gap-2">
+          <input id="auto-mask" v-model="isAutoMaskEnabled" type="checkbox" class="mt-0.5 size-4 shrink-0 accent-primary" />
           <span>
-            <strong class="block text-textMain">Background generation</strong>
-            <span v-if="canGenerateInBackground">Keep this app open. Google stores prompts, references and results for up to 55 days.</span>
-            <span v-else>Select Nano Banana 3 and 4K or 8K to enable.</span>
+            <strong class="block">Auto mask</strong>
+            <span class="text-text-muted">Fades the edges of the drawn zone into the image.</span>
           </span>
         </label>
+        <div v-if="isAutoMaskEnabled" class="flex items-center gap-2.5 pl-6">
+          <input v-model.number="autoMaskFade" type="range" :min="FADE_MIN" :max="FADE_MAX" step="1" aria-label="Fade width"
+            class="gv-mask-range min-w-0 flex-1" :style="rangeFillStyle(autoMaskFade, FADE_MIN, FADE_MAX)" />
+          <span class="w-8 text-right text-[11px] tabular-nums text-primary">{{ autoMaskFade }}%</span>
+        </div>
       </div>
 
       <div v-show="activeSidebarTab === 'prompt' && thinkingLevels.length" class="flex flex-col gap-2">
@@ -1643,8 +1696,13 @@ watch(() => store.activeNodeId, () => {
                   ? 'border-yellow-300/40 bg-black'
                   : 'border-yellow-300/30 bg-background/60'">
               <div v-if="displayedPrimaryReference" class="h-24 flex items-center justify-center">
-                <img
-                  :src="isPrimaryReferenceImplicit && activeImageNode ? getNodePreviewImage(activeImageNode) : displayedPrimaryReference.dataUrl"
+                <img v-if="isPrimaryReferenceImplicit && activeImageNode"
+                  :src="getNodePreviewImage(activeImageNode)"
+                  :title="displayedPrimaryReference.sourceUri || displayedPrimaryReference.kind"
+                  class="w-full h-full object-contain opacity-90" />
+                <ScaledImage v-else
+                  :source="displayedPrimaryReference.dataUrl"
+                  :track-key="`ws:${store.activeWorkspaceId}:ref:0`"
                   :title="displayedPrimaryReference.sourceUri || displayedPrimaryReference.kind"
                   class="w-full h-full object-contain opacity-90" />
               </div>
@@ -1671,7 +1729,7 @@ watch(() => store.activeNodeId, () => {
               v-for="(img, idx) in secondaryReferences"
               :key="img.id"
               class="relative shrink-0 w-16 h-16 rounded border border-border group">
-              <img :src="img.dataUrl" :title="img.sourceUri || img.kind" class="w-full h-full object-cover rounded opacity-80" />
+              <ScaledImage :source="img.dataUrl" :track-key="`ws:${store.activeWorkspaceId}:ref:${idx + 1}`" :title="img.sourceUri || img.kind" class="w-full h-full object-cover rounded opacity-80" />
               <button
                 @click="store.removeReferenceImage(idx + 1)"
                 class="absolute -top-2 -right-2 bg-surface hover:bg-red-500/20 text-red-500 rounded-full p-1 opacity-0 group-hover:opacity-100 transition-opacity">

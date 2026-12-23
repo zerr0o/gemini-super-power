@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, net } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu } from 'electron'
 import type { OpenDialogOptions, SaveDialogOptions } from 'electron'
 import { autoUpdater } from 'electron-updater'
 import { fileURLToPath } from 'node:url'
@@ -300,35 +300,6 @@ function createWindow() {
   }
 }
 
-// Chromium's CORS preflight rejects Api-Revision. Keep this transport limited to
-// the two Google Interactions operations used by background generation.
-ipcMain.handle('gemini:interaction', async (event, key: string, body: string | null, id?: string) => {
-  if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) {
-    throw new Error('Untrusted interaction request')
-  }
-  const create = typeof body === 'string'
-  if (!create && (!id || typeof id !== 'string' || id === '.' || id === '..')) {
-    throw new Error('Invalid interaction ID')
-  }
-  const endpoint = 'https://generativelanguage.googleapis.com/v1beta/interactions'
-  const url = create ? endpoint : `${endpoint}/${encodeURIComponent(id!)}`
-  const response = await net.fetch(url, {
-    method: create ? 'POST' : 'GET',
-    headers: {
-      'x-goog-api-key': key,
-      'Content-Type': 'application/json',
-      'Api-Revision': '2026-05-20',
-    },
-    body: body ?? undefined,
-    redirect: 'error',
-    credentials: 'omit',
-    cache: 'no-store',
-    signal: AbortSignal.timeout(create ? 120_000 : 90_000),
-  })
-  const data = await response.json().catch(() => null)
-  return { status: response.status, data }
-})
-
 ipcMain.handle('app-updater:get-state', () => appUpdateState)
 
 ipcMain.handle('app-updater:check', async () => {
@@ -412,6 +383,19 @@ app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) {
     createWindow()
   }
+})
+
+// Two instances would share one data folder: the second cannot read it and starts
+// without the API key or any project. This also covers a dev build next to the installed app.
+if (!app.requestSingleInstanceLock()) {
+  console.error('Gemini Super Power is already running. Close it before starting another instance.')
+  app.exit(0)
+}
+
+app.on('second-instance', () => {
+  if (!win) return
+  if (win.isMinimized()) win.restore()
+  win.focus()
 })
 
 app.whenReady().then(async () => {

@@ -11,6 +11,7 @@ import {
   saveBranchPsdExport,
   saveLayerExportBundle,
 } from '../services/layerExport';
+import ScaledImage from './ScaledImage.vue';
 import { formatImageSize, resolveNodeFinalImageSize, resolveNodeGeneratedImageSize } from '../services/imageDimensions';
 
 const store = useAppStore();
@@ -57,12 +58,14 @@ function shorten(value: string | null, max = 72) {
   return `${value.slice(0, max - 3)}...`;
 }
 
-function getReferencePreview(reference: typeof referenceSnapshots.value[number]) {
-  if (reference.dataUrl) return reference.dataUrl;
-  if (!reference.sourceNodeId) return '';
-
-  const sourceNode = store.nodes.find(node => node.id === reference.sourceNodeId) || null;
-  return sourceNode?.finalResultBase64 || sourceNode?.blobBase64 || '';
+function referenceImage(reference: typeof referenceSnapshots.value[number], index: number) {
+  if (reference.dataUrl) return { source: reference.dataUrl, trackKey: `${activeImageNode.value?.id}:ref:${index}` };
+  const sourceNode = store.nodes.find(node => node.id === reference.sourceNodeId);
+  return {
+    source: sourceNode?.blobBase64,
+    trackKey: `${sourceNode?.id}:blob`,
+    placeholder: sourceNode?.finalResultThumbnailBase64,
+  };
 }
 
 function isLegacyNode() {
@@ -209,7 +212,7 @@ async function exportPsd() {
           <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div class="rounded-xl border border-border bg-background/60 overflow-hidden">
               <div class="aspect-[4/3] bg-black flex items-center justify-center">
-                <img :src="preview || activeImageNode.finalResultBase64 || activeImageNode.blobBase64" class="w-full h-full object-contain" />
+                <img :src="preview || activeImageNode.finalResultThumbnailBase64 || activeImageNode.blobBase64" class="w-full h-full object-contain" />
               </div>
               <div class="p-3">
                 <p class="text-xs uppercase tracking-[0.2em] text-textMuted">Final Output</p>
@@ -220,9 +223,10 @@ async function exportPsd() {
 
             <div class="rounded-xl border border-border bg-background/60 overflow-hidden">
               <div class="aspect-[4/3] bg-black flex items-center justify-center">
-                <img
+                <ScaledImage
                   v-if="activeImageNode.geminiResultBase64"
-                  :src="activeImageNode.geminiResultBase64"
+                  :source="activeImageNode.geminiResultBase64"
+                  :track-key="`${activeImageNode.id}:gemini`"
                   class="w-full h-full object-contain" />
                 <div v-else class="text-xs text-textMuted px-4 text-center">No raw Gemini patch stored for this node.</div>
               </div>
@@ -235,9 +239,11 @@ async function exportPsd() {
 
             <div class="rounded-xl border border-border bg-background/60 overflow-hidden">
               <div class="aspect-[4/3] bg-black flex items-center justify-center">
-                <img
+                <ScaledImage
                   v-if="rootNode"
-                  :src="rootNode.finalResultBase64 || rootNode.blobBase64"
+                  :source="rootNode.blobBase64"
+                  :track-key="`${rootNode.id}:blob`"
+                  :placeholder="rootNode.finalResultThumbnailBase64"
                   class="w-full h-full object-contain" />
                 <div v-else class="text-xs text-textMuted px-4 text-center">No root node available.</div>
               </div>
@@ -380,11 +386,11 @@ async function exportPsd() {
 
         <div v-if="referenceSnapshots.length > 0" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           <div
-            v-for="reference in referenceSnapshots"
+            v-for="(reference, index) in referenceSnapshots"
             :key="reference.id"
             class="rounded-xl border border-border bg-background/60 overflow-hidden">
             <div class="aspect-[4/3] bg-black flex items-center justify-center">
-              <img v-if="getReferencePreview(reference)" :src="getReferencePreview(reference)" class="w-full h-full object-contain" />
+              <ScaledImage v-if="referenceImage(reference, index).source" v-bind="referenceImage(reference, index)" class="w-full h-full object-contain" />
               <div v-else class="text-xs text-textMuted px-4 text-center">Preview unavailable.</div>
             </div>
             <div class="p-3 text-sm flex flex-col gap-2">

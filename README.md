@@ -7,13 +7,14 @@ https://github.com/user-attachments/assets/c03f60c4-fd63-442b-acd6-5c0499243b7d
 ## Highlights
 
 - Gemini image generation, with the model list loaded from the Google API and output up to 8K
-- Optional background generation for long 4K and 8K requests with Nano Banana 3
 - Branch-based node history with parent/child navigation
 - Before/after lineage preview with `A`, `Up`, `Down`, and `Space`
 - Layer-based export package and PSD export
 - Live layer mask painting on the generation canvas
+- Auto mask: fades the edges of a drawn zone into the image, as an editable layer mask
 - Dedicated Layer Mask Studio workspace
 - Pixel density heatmap overlay
+- Project picker with thumbnails to open, create, rename, and delete projects
 - Workspace/session persistence in IndexedDB
 - Electron desktop packaging and auto-update support through GitHub Releases
 
@@ -91,7 +92,7 @@ VITE_GEMINI_API_KEY=AIzaSy...
 ### Navigate History
 
 - `A`: hold to preview lineage
-- `Up` / `Down`: move backward or forward through the active branch while holding `A`
+- `Up` / `Down`: move backward or forward through the branch while holding `A`. From the original image, `A` opens the next step last visited
 - `Space`: jump to the currently previewed lineage node while holding `A`
 
 ### Edit Layer Masks
