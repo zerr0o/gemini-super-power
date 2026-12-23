@@ -265,27 +265,26 @@ onMounted(() => {
       </Transition>
 
       <header
-         class="h-10 bg-surface border-b border-border flex items-center justify-between px-4 app-region-drag select-none shrink-0">
-         <div class="flex items-center gap-4">
-            <div class="text-[10px] font-bold tracking-[0.2em] text-textMuted flex items-center">
+         class="h-10 bg-surface border-b border-border flex items-center gap-4 px-4 app-region-drag select-none shrink-0">
+         <div class="flex min-w-0 flex-1 basis-0 items-center gap-4">
+            <div class="shrink-0 text-[10px] font-bold tracking-[0.2em] text-textMuted flex items-center">
                GEMINI <span class="text-primary ml-1">SUPER POWER</span>
             </div>
-            <div class="w-px h-4 bg-border"></div>
+            <div class="w-px h-4 shrink-0 bg-border"></div>
 
-            <div class="flex items-center gap-2 app-region-no-drag">
+            <div class="min-w-0 app-region-no-drag">
                <button @click="showProjects = true" title="Projects" aria-haspopup="dialog"
-                  class="flex max-w-72 items-center gap-2 rounded-lg border border-border px-2.5 py-1 text-xs transition-colors hover:border-primary/50 hover:text-primary">
+                  class="flex max-w-full items-center gap-2 rounded-lg border border-border px-2.5 py-1 text-xs transition-colors hover:border-primary/50 hover:text-primary">
                   <FolderOpen :size="14" class="shrink-0" />
                   <span class="truncate">{{ store.activeWorkspace?.name || 'Projects' }}</span>
                   <ChevronDown :size="13" class="shrink-0" />
                </button>
-               <span v-if="store.isSaveFailing" role="alert"
-                  class="rounded-lg border border-red-500/50 bg-red-500/15 px-2.5 py-1 text-xs font-medium text-red-200">
-                  Saving failed. Export your images before closing the app.
-               </span>
             </div>
          </div>
 
+         <div id="canvas-tools" class="shrink-0"></div>
+
+         <div class="flex flex-1 basis-0 justify-end">
          <div data-tour="export" class="flex items-center gap-1.5 app-region-no-drag">
             <button
                class="h-7 px-2.5 rounded-lg border text-[10px] uppercase tracking-[0.16em] transition-colors flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-default"
@@ -332,7 +331,13 @@ onMounted(() => {
                {{ layerExportState === 'saving' ? '...' : layerExportState === 'saved' ? 'Saved' : layerExportState === 'error' ? 'Retry' : 'Layers' }}
             </button>
          </div>
+         </div>
       </header>
+
+      <p v-if="store.isSaveFailing" role="alert"
+         class="shrink-0 border-b border-red-500/50 bg-red-500/20 px-4 py-1.5 text-center text-xs font-medium text-red-100">
+         Saving failed. Export your images before closing the app.
+      </p>
 
       <div class="flex flex-1 overflow-hidden">
          <aside class="w-14 bg-surface border-r border-border flex flex-col items-center py-4 gap-4">

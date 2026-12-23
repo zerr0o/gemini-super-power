@@ -133,7 +133,7 @@ Strict mode enabled with `noUnusedLocals` and `noUnusedParameters`. Target ES202
 
 ### Pixel Density Overlay
 
-Generation view includes a pixel-density heatmap panel (bottom-right, closed by default). Computed per layer from generated pixel dimensions vs layer coverage area. Opacity adjustable via slider. See `src/services/pixelDensity.ts`.
+Generation view includes a pixel-density heatmap, toggled from the title bar. Zoom, Search Grounding and Pixel Density are teleported there (`#canvas-tools` in `App.vue`) so nothing covers the image. Computed per layer from generated pixel dimensions vs layer coverage area. Opacity adjustable via slider. See `src/services/pixelDensity.ts`.
 
 ### Troubleshooting
 

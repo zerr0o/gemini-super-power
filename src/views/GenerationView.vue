@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, nextTick, computed, watch, onMounted, onBeforeUnmount, shallowReactive } from 'vue';
-import { Brush, ChevronDown, ChevronUp, Eye, EyeOff, Type, Search, Loader2, Info, RotateCcw, Undo2, X, Upload, Image as ImageIcon, Star, TriangleAlert } from 'lucide-vue-next';
+import { Brush, ChevronDown, Eye, EyeOff, Grid3x3, Type, Search, Loader2, Info, RotateCcw, Undo2, X, Upload, Image as ImageIcon, Star, TriangleAlert } from 'lucide-vue-next';
 import BranchPanel, { type BranchStep } from '../components/BranchPanel.vue';
 import ScaledImage from '../components/ScaledImage.vue';
 import CanvasSelection, {
@@ -338,7 +338,17 @@ const isDensityOverlayEnabled = ref(false);
 const densityOverlaySrc = ref<string | null>(null);
 const densitySummary = ref<Awaited<ReturnType<typeof buildPixelDensitySummary>> | null>(null);
 const densityOverlayOpacity = ref(0.7);
-const isDensityPanelCollapsed = ref(true);
+const isDensityOptionsOpen = ref(false);
+const densityButton = ref<HTMLElement | null>(null);
+const densityOptions = ref<HTMLElement | null>(null);
+// The browser closes a popover on Escape or an outside click, but does not anchor it.
+function placeDensityOptions(event: Event) {
+  isDensityOptionsOpen.value = (event as ToggleEvent).newState === 'open';
+  const anchor = densityButton.value?.getBoundingClientRect();
+  if (!anchor || !densityOptions.value) return;
+  densityOptions.value.style.left = `${anchor.left}px`;
+  densityOptions.value.style.top = `${anchor.bottom + 14}px`;
+}
 
 const workAreaSize = computed(() => {
   if (activeCropData.value) {
@@ -694,7 +704,7 @@ watch(previewedNodeId, async (id, _, onCleanup) => {
 let _densityTimer: ReturnType<typeof setTimeout> | null = null;
 watch(
   () => [
-    isDensityOverlayEnabled.value || !isDensityPanelCollapsed.value,
+    isDensityOverlayEnabled.value || isDensityOptionsOpen.value,
     store.activeNodeId,
     activeLineageNodes.value.map(n => n.id).join(':'),
   ],
@@ -705,7 +715,7 @@ watch(
       if (_densityTimer !== null) { clearTimeout(_densityTimer); _densityTimer = null; }
     });
 
-    if (!store.activeNodeId || (!isDensityOverlayEnabled.value && isDensityPanelCollapsed.value)) {
+    if (!store.activeNodeId || (!isDensityOverlayEnabled.value && !isDensityOptionsOpen.value)) {
       densityOverlaySrc.value = null;
       densitySummary.value = null;
       return;
@@ -1368,16 +1378,16 @@ watch(() => store.activeNodeId, () => {
 </script>
 
 <template>
-  <main v-show="isActive" class="flex-1 relative bg-[#111] overflow-hidden flex flex-col">
-    <div v-show="!isShowingParentPreview"
-      class="absolute top-4 left-1/2 -translate-x-1/2 z-50 bg-surface/80 backdrop-blur-md px-4 py-2 rounded-full border border-border flex items-center gap-4 text-sm shadow-xl tooltip-container">
+  <!-- In the title bar, so it never covers the image. -->
+  <Teleport defer to="#canvas-tools">
+    <div v-show="isActive" class="flex items-center gap-3 whitespace-nowrap text-sm app-region-no-drag">
       <button
         class="w-6 h-6 rounded-full border border-border text-textMuted hover:text-primary hover:border-primary transition-colors text-xs flex items-center justify-center"
         @click="zoomOutCanvas"
         :disabled="!activeImageNode">
         -
       </button>
-      <span class="text-textMuted text-xs min-w-[72px] text-center">Zoom: {{ canvasView.zoomPercent }}%</span>
+      <span class="text-textMuted text-xs min-w-[72px] text-center tabular-nums">Zoom: {{ canvasView.zoomPercent }}%</span>
       <button
         class="w-6 h-6 rounded-full border border-border text-textMuted hover:text-primary hover:border-primary transition-colors text-xs flex items-center justify-center"
         @click="zoomInCanvas"
@@ -1393,7 +1403,7 @@ watch(() => store.activeNodeId, () => {
       </button>
       <div class="w-px h-4 bg-border"></div>
       <span
-        class="text-[11px] transition-colors"
+        class="hidden text-[11px] transition-colors xl:inline"
         :class="canvasView.canPan ? 'text-textMuted opacity-100' : 'text-textMuted opacity-40'">
         Ctrl+drag to pan
       </span>
@@ -1401,13 +1411,52 @@ watch(() => store.activeNodeId, () => {
         class="hover:text-primary transition-colors flex items-center gap-1 text-xs"
         :class="{ 'text-primary': useSearchGrounding }"
         v-if="supportsSearch(model)"
+        aria-label="Search Grounding" :aria-pressed="useSearchGrounding"
         @click="useSearchGrounding = !useSearchGrounding"
         title="Enable Google Search Grounding to let the AI fetch realtime data for prompt accuracy.">
-        <Search :size="12" /> Search Grounding
+        <Search :size="12" /> <span class="hidden lg:inline">Search Grounding</span>
         <Info :size="10" class="opacity-50 inline-block" />
       </button>
+      <div class="flex items-center gap-1">
+        <button ref="densityButton" class="flex items-center gap-1 text-xs transition-colors hover:text-primary disabled:pointer-events-none disabled:opacity-40"
+          :class="{ 'text-primary': isDensityOverlayEnabled }"
+          aria-label="Pixel Density" :aria-pressed="isDensityOverlayEnabled" :disabled="!activeImageNode || isMaskEditorEnabled"
+          title="Show the generated size divided by the covered layer area"
+          @click="isDensityOverlayEnabled = !isDensityOverlayEnabled">
+          <Grid3x3 :size="12" /> <span class="hidden xl:inline">Pixel Density</span>
+        </button>
+        <button popovertarget="density-options" aria-label="Pixel Density options" title="Pixel Density options"
+          class="rounded p-0.5 text-text-muted transition-colors hover:text-primary disabled:pointer-events-none disabled:opacity-40"
+          :disabled="!activeImageNode || isMaskEditorEnabled">
+          <ChevronDown :size="13" />
+        </button>
+      </div>
+      <div id="density-options" ref="densityOptions" popover @beforetoggle="placeDensityOptions"
+        class="inset-auto w-60 rounded-xl border border-border bg-surface p-3 text-xs text-text-main shadow-xl">
+        <div class="flex flex-col gap-3">
+          <label class="flex flex-col gap-2">
+            <span class="flex justify-between">Overlay opacity <span class="tabular-nums text-text-muted">{{ formatOpacity(densityOverlayOpacity) }}</span></span>
+            <input v-model.number="densityOverlayOpacity" type="range" min="0.2" max="0.95" step="0.05" class="gv-mask-range w-full"
+              :style="rangeFillStyle(densityOverlayOpacity, 0.2, 0.95)" :disabled="!isDensityOverlayEnabled" />
+          </label>
+          <p class="flex justify-between">Visible range
+            <span class="tabular-nums text-text-muted">{{ densitySummary ? `${formatDensity(densitySummary.minDensity)} to ${formatDensity(densitySummary.maxDensity)}` : 'Calculating...' }}</span>
+          </p>
+          <div>
+            <div class="h-2 rounded-full border border-white/10"
+              style="background: linear-gradient(90deg, rgb(239,68,68) 0%, rgb(249,115,22) 38%, rgb(250,204,21) 52%, rgb(74,222,128) 100%);"></div>
+            <div class="mt-1.5 flex justify-between text-[11px]">
+              <span class="text-red-300">&lt; 1x</span>
+              <span class="text-yellow-200">1x</span>
+              <span class="text-green-300">&gt; 1x</span>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
+  </Teleport>
 
+  <main v-show="isActive" class="flex-1 relative bg-[#111] overflow-hidden flex flex-col">
     <div class="flex-1 flex overflow-hidden p-8 items-center justify-center">
       <template v-if="activeImageNode">
         <div class="relative w-full h-full">
@@ -1443,66 +1492,6 @@ watch(() => store.activeNodeId, () => {
             @update:view="handleCanvasView"
             @update:brush-radius="r => maskBrushRadius = r"
             @update:brush-hardness="h => maskBrushHardness = h" />
-
-          <div
-            v-show="!isMaskEditorEnabled && !isShowingParentPreview"
-            class="absolute bottom-4 right-4 z-30 rounded-2xl border border-border bg-surface/88 backdrop-blur-md shadow-xl p-3 flex flex-col gap-3 transition-all"
-            :class="isDensityPanelCollapsed ? 'w-auto min-w-[180px]' : 'w-[250px]'">
-            <div class="flex items-center justify-between gap-3">
-              <div>
-                <p class="text-[11px] uppercase tracking-[0.2em] text-textMuted">Pixel Density</p>
-                <p v-if="!isDensityPanelCollapsed" class="text-[11px] text-textMuted/80 mt-1">Generated size divided by covered layer area.</p>
-              </div>
-              <div class="flex items-center gap-2">
-                <button
-                  class="shrink-0 px-2.5 py-1 rounded-full border text-[11px] transition-colors"
-                  :class="isDensityOverlayEnabled
-                    ? 'border-primary bg-primary text-[#000] font-semibold'
-                    : 'border-border text-textMuted hover:border-primary hover:text-primary'"
-                  @click="isDensityOverlayEnabled = !isDensityOverlayEnabled">
-                  {{ isDensityOverlayEnabled ? 'On' : 'Off' }}
-                </button>
-                <button
-                  class="w-7 h-7 rounded-full border border-border text-textMuted hover:text-primary hover:border-primary transition-colors flex items-center justify-center"
-                  :title="isDensityPanelCollapsed ? 'Open density panel' : 'Hide density panel'"
-                  @click="isDensityPanelCollapsed = !isDensityPanelCollapsed">
-                  <ChevronUp v-if="isDensityPanelCollapsed" :size="14" />
-                  <ChevronDown v-else :size="14" />
-                </button>
-              </div>
-            </div>
-
-            <div v-if="!isDensityPanelCollapsed" class="rounded-xl border border-white/8 bg-background/50 p-2.5 flex flex-col gap-3">
-              <div class="flex flex-col gap-1.5">
-                <div class="flex items-center justify-between text-[11px] text-textMuted">
-                  <span>Overlay Opacity</span>
-                  <span>{{ formatOpacity(densityOverlayOpacity) }}</span>
-                </div>
-                <input
-                  v-model.number="densityOverlayOpacity"
-                  type="range"
-                  min="0.2"
-                  max="0.95"
-                  step="0.05"
-                  class="w-full accent-yellow-400 disabled:opacity-40"
-                  :disabled="!isDensityOverlayEnabled" />
-              </div>
-
-              <div class="flex items-center justify-between text-[11px] text-textMuted">
-                <span>Visible Range</span>
-                <span>{{ densitySummary ? `${formatDensity(densitySummary.minDensity)} to ${formatDensity(densitySummary.maxDensity)}` : 'Calculating...' }}</span>
-              </div>
-              <div
-                class="h-2 rounded-full border border-white/10"
-                style="background: linear-gradient(90deg, rgb(239,68,68) 0%, rgb(249,115,22) 38%, rgb(250,204,21) 52%, rgb(74,222,128) 100%);">
-              </div>
-              <div class="flex items-center justify-between text-[11px]">
-                <span class="text-red-300/90">&lt; 1x</span>
-                <span class="text-yellow-200/90">1x</span>
-                <span class="text-green-300/90">&gt; 1x</span>
-              </div>
-            </div>
-          </div>
         </div>
       </template>
       <template v-else-if="!isGenerating">
