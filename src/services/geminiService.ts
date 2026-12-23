@@ -1,4 +1,6 @@
 import { GoogleGenAI, ThinkingLevel as GeminiThinkingLevel } from '@google/genai';
+import { blobToDataUrl, readBlob } from './blobStore';
+import { measureImage } from './imageDimensions';
 
 export type AspectRatio = '1:1' | '1:4' | '1:8' | '2:3' | '3:2' | '3:4' | '4:1' | '4:3' | '4:5' | '5:4' | '8:1' | '9:16' | '16:9' | '21:9';
 export type Resolution = '512' | '1K' | '2K' | '4K' | '8K';
@@ -104,46 +106,39 @@ const CHARS_PER_PIXEL = 0.25;
 interface Size { width: number; height: number }
 
 export interface ReferencePlan {
-  source: string;
+  source: Blob;
   from: Size;
   to: Size;
   maxChars: number;
   compress: boolean;
 }
 
-async function readSize(source: string): Promise<Size> {
-  const image = new Image();
-  await new Promise(resolve => {
-    image.onload = image.onerror = resolve;
-    image.src = source;
-  });
-  return { width: image.naturalWidth, height: image.naturalHeight };
-}
-
 // Decides the size of every copy without encoding anything, so the user can be warned first.
-export async function planReferences(sources: string[], maxPixels: number): Promise<ReferencePlan[]> {
+export async function planReferences(references: (string | Blob)[], maxPixels: number): Promise<ReferencePlan[]> {
   const plans: ReferencePlan[] = [];
   let budget = MAX_INLINE_CHARS;
+  const sources = await Promise.all(references.map(readBlob));
   // Lightest first, so small references leave their unused share to the heavy ones.
-  const order = sources.map((_, index) => index).sort((a, b) => sources[a].length - sources[b].length);
+  const order = sources.map((_, index) => index).sort((a, b) => sources[a].size - sources[b].size);
   for (const [done, index] of order.entries()) {
     const source = sources[index];
     const maxChars = budget / (order.length - done);
-    const from = await readSize(source);
-    const pixels = from.width * from.height;
+    const chars = source.size * 4 / 3 + 100;
     // Formats Chromium cannot decode (HEIC) are sent unchanged.
-    const compress = pixels > 0 && (pixels > maxPixels || source.length > maxChars);
+    const from = await measureImage(source).catch(() => null) ?? { width: 0, height: 0 };
+    const pixels = from.width * from.height;
+    const compress = pixels > 0 && (pixels > maxPixels || chars > maxChars);
     const scale = compress ? Math.min(1, Math.sqrt(Math.min(maxPixels, maxChars / CHARS_PER_PIXEL) / pixels)) : 1;
     const to = { width: Math.max(1, Math.round(from.width * scale)), height: Math.max(1, Math.round(from.height * scale)) };
     plans[index] = { source, from, to, maxChars, compress };
-    budget -= compress ? Math.min(maxChars, to.width * to.height * CHARS_PER_PIXEL) : source.length;
+    budget -= compress ? Math.min(maxChars, to.width * to.height * CHARS_PER_PIXEL) : chars;
   }
   return plans;
 }
 
 // Only the copy sent to Google changes: stored references, composites and exports keep every pixel.
 export async function compressReference({ source, to, maxChars }: ReferencePlan): Promise<string> {
-  const bitmap = await createImageBitmap(await (await fetch(source)).blob());
+  const bitmap = await createImageBitmap(source);
   const draw = (width: number, height: number) => {
     const canvas = new OffscreenCanvas(Math.max(1, Math.round(width)), Math.max(1, Math.round(height)));
     const ctx = canvas.getContext('2d')!;
@@ -161,12 +156,7 @@ export async function compressReference({ source, to, maxChars }: ReferencePlan)
       for (const quality of [0.92, 0.8, 0.65, 0.5]) {
         const blob = await canvas.convertToBlob({ type, quality });
         if (blob.size * 4 / 3 + 100 > maxChars) continue;
-        return await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result as string);
-          reader.onerror = () => reject(reader.error);
-          reader.readAsDataURL(blob);
-        });
+        return await blobToDataUrl(blob);
       }
     }
   } finally {

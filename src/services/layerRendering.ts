@@ -1,4 +1,5 @@
 import type { LayerMaskPayload } from '../stores/appStore';
+import { blobToDataUrl, isBlobRef, readBlob } from './blobStore';
 
 export interface RenderableLayer {
   left: number;
@@ -12,6 +13,21 @@ export interface RenderableLayer {
 const IMAGE_CACHE_MAX = 8;
 const imageCache = new Map<string, Promise<HTMLImageElement>>();
 
+async function openImage(source: string): Promise<HTMLImageElement> {
+  const url = isBlobRef(source) ? URL.createObjectURL(await readBlob(source)) : source;
+  try {
+    return await new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('Unable to decode image payload for layer rendering.'));
+      img.src = url;
+    });
+  } finally {
+    // The element keeps its bytes once loaded.
+    if (url !== source) URL.revokeObjectURL(url);
+  }
+}
+
 export function loadCachedImage(dataUrl: string): Promise<HTMLImageElement> {
   const existing = imageCache.get(dataUrl);
   if (existing) {
@@ -20,13 +36,8 @@ export function loadCachedImage(dataUrl: string): Promise<HTMLImageElement> {
     return existing;
   }
 
-  const promise = new Promise<HTMLImageElement>((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('Unable to decode image payload for layer rendering.'));
-    img.src = dataUrl;
-  });
-
+  const promise = openImage(dataUrl);
+  promise.catch(() => imageCache.delete(dataUrl));
   imageCache.set(dataUrl, promise);
 
   if (imageCache.size > IMAGE_CACHE_MAX) {
@@ -37,15 +48,14 @@ export function loadCachedImage(dataUrl: string): Promise<HTMLImageElement> {
   return promise;
 }
 
-export function canvasToDataUrl(canvas: HTMLCanvasElement): Promise<string> {
-  return new Promise((resolve) => {
-    canvas.toBlob((blob) => {
-      if (!blob) { resolve(canvas.toDataURL('image/png')); return; }
-      const reader = new FileReader();
-      reader.onloadend = () => resolve(reader.result as string);
-      reader.readAsDataURL(blob);
-    }, 'image/png');
+export function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('Unable to encode this image.')), 'image/png');
   });
+}
+
+export async function canvasToDataUrl(canvas: HTMLCanvasElement): Promise<string> {
+  return blobToDataUrl(await canvasToBlob(canvas));
 }
 
 export function createSolidMaskCanvas(width: number, height: number, value = 255) {

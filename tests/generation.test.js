@@ -5,8 +5,8 @@ const sizeOfRequest = request => request.config.imageConfig.imageSize;
 const buttons = () => ['Retry', 'Cancel', 'Generate Art'].filter(text => button(text, $('aside.border-l')));
 
 async function exported() {
-  const { buildBranchLayerStack } = await import('/src/services/layerExport.ts');
-  return (await buildBranchLayerStack(store().nodes, store().activeNodeId)).finalCompositeDataUrl;
+  const { buildBranchLayerStack, renderStack } = await import('/src/services/layerExport.ts');
+  return (await renderStack(await buildBranchLayerStack(store().nodes, store().activeNodeId))).toDataURL();
 }
 
 export default {

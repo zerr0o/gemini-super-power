@@ -4,14 +4,16 @@ export interface PreviewJob {
   height: number;
   base?: Blob;
   zoom: boolean;
+  /** Output format of the frames. PNG by default, because a frame can be the base of the next one. */
+  type?: string;
   layers: {
     id: string;
     left: number;
     top: number;
     width: number;
     height: number;
-    image: Blob | string;
-    mask?: string;
+    image: Blob;
+    mask?: Blob;
     save: boolean;
   }[];
 }
@@ -22,27 +24,22 @@ const linear = Float32Array.from({ length: 256 }, (_, i) => {
   return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
 });
 
-async function bitmap(source: Blob | string) {
-  const blob = typeof source === 'string' ? await (await fetch(source)).blob() : source;
-  return createImageBitmap(blob);
-}
-
-async function render({ width, height, base, layers, zoom }: PreviewJob) {
+async function render({ width, height, base, layers, zoom, type }: PreviewJob) {
   const pending: Promise<void>[] = [];
   const canvas = new OffscreenCanvas(width, height);
   const ctx = canvas.getContext('2d')!;
   ctx.imageSmoothingQuality = 'high';
   if (base) {
-    const image = await bitmap(base);
+    const image = await createImageBitmap(base);
     ctx.drawImage(image, 0, 0);
     image.close();
   }
   for (const layer of layers) {
-    const image = await bitmap(layer.image);
+    const image = await createImageBitmap(layer.image);
     if (layer.mask) {
       const surface = new OffscreenCanvas(layer.width, layer.height);
       const brush = surface.getContext('2d', { willReadFrequently: true })!;
-      const mask = await bitmap(layer.mask);
+      const mask = await createImageBitmap(layer.mask);
       brush.drawImage(mask, 0, 0, layer.width, layer.height);
       mask.close();
       // Grayscale mask: black hides, white reveals.
@@ -62,7 +59,7 @@ async function render({ width, height, base, layers, zoom }: PreviewJob) {
     image.close();
     if (layer.save && !zoom) {
       // Snapshot now, then continue composing while the previous frame encodes.
-      pending.push(canvas.convertToBlob().then(blob => {
+      pending.push(canvas.convertToBlob(type ? { type, quality: 0.85 } : undefined).then(blob => {
         self.postMessage({ id: layer.id, blob });
       }));
       if (pending.length >= 3) await pending.shift();

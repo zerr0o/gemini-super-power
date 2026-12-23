@@ -13,11 +13,13 @@ import { useAppStore } from '../stores/appStore';
 import type { GenerationSettings, ImageDimensions, ImageNode, LayerMaskPayload, ModificationBox, ReferenceImageAsset } from '../stores/appStore';
 import { DEFAULT_MODELS, isHighResolution, listImageModels, getThinkingLevels, supportsSearch, findClosestRatio, generateImage, planReferences, compressReference, ASPECT_RATIO_VALUES, getSupportedAspectRatios, getSupportedResolutions } from '../services/geminiService';
 import type { GenerationParams, ReferencePlan, AspectRatio, Resolution, GenerationModel, ThinkingLevel } from '../services/geminiService';
-import { getImageDimensionsFromDataUrl, resolveNodeFinalImageSize } from '../services/imageDimensions';
-import { buildBranchLayerStack, buildNodeLineage, type BranchLayerStack } from '../services/layerExport';
-import { useLayerPreviews, fullSizeSource } from '../services/layerPreviews';
+import { measureImage, resolveNodeFinalImageSize } from '../services/imageDimensions';
+import { buildBranchLayerStack, buildNodeLineage, renderStack, type BranchLayerStack } from '../services/layerExport';
+import { renderSmall, useLayerPreviews } from '../services/layerPreviews';
+import { blobToDataUrl, putBlob, readBlob } from '../services/blobStore';
+import { scaleImage, THUMBNAIL_MAX_SIDE, thumbnailOf } from '../services/scaledImages';
 import { createFadeMask } from '../services/autoMask';
-import { canvasToDataUrl, createMaskedLayerCanvas, loadCachedImage, renderLayerComposite } from '../services/layerRendering';
+import { canvasToBlob, loadCachedImage } from '../services/layerRendering';
 import { buildPixelDensitySummary } from '../services/pixelDensity';
 
 const props = withDefaults(defineProps<{
@@ -152,26 +154,22 @@ const canvasSrc = computed(() => {
   return previews.cache.get(node.id)?.url || getNodePreviewImage(node);
 });
 async function currentStack() {
-  return buildBranchLayerStack(store.nodes, store.activeNodeId, workspaceName.value, true);
+  return buildBranchLayerStack(store.nodes, store.activeNodeId, workspaceName.value);
 }
 async function cropSource() {
   const stack = await currentStack();
-  if (stack.layers.length === 1 && !stack.layers[0].layerMask) return loadCachedImage(stack.rootCompositeDataUrl);
-  return renderLayerComposite(stack.layers, stack.documentWidth, stack.documentHeight);
+  const [first] = stack.layers;
+  if (stack.layers.length === 1 && !first.layerMask) return loadCachedImage(first.sourceDataUrl);
+  return renderStack(stack);
 }
 const primaryReference = computed(() => store.referenceImages[0] || null);
 const secondaryReferences = computed(() => store.referenceImages.slice(1));
 const hasExplicitPrimaryReference = computed(() => !!primaryReference.value);
 const canAddSecondaryReference = computed(() => store.referenceImages.length < 14);
+// Without a chosen reference, the whole active image is sent. It is drawn from the branch when needed.
 const implicitPrimaryReference = computed<ReferenceImageAsset | null>(() => {
-  const activeNode = activeImageNode.value;
-  const implicitImageSrc = activeNode?.blobBase64;
-  if (!activeNode || !implicitImageSrc) return null;
-
-  return createReferenceAsset(implicitImageSrc, 'implicit-node', {
-    sourceUri: activeNode.sourceUri ?? null,
-    sourceNodeId: activeNode.id,
-  });
+  const node = activeImageNode.value;
+  return node && createReferenceAsset('', 'implicit-node', { sourceUri: node.sourceUri ?? null, sourceNodeId: node.id });
 });
 const displayedPrimaryReference = computed(() => primaryReference.value || implicitPrimaryReference.value);
 const isPrimaryReferenceImplicit = computed(() => !primaryReference.value && !!implicitPrimaryReference.value);
@@ -332,7 +330,6 @@ const canvasRef = ref<any>(null);
 const fileInput = ref<HTMLInputElement | null>(null);
 const refFileInput = ref<HTMLInputElement | null>(null);
 const promptInput = ref<HTMLTextAreaElement | null>(null);
-const THUMBNAIL_MAX_SIDE = 256;
 const activeImageFinalSize = ref<ImageDimensions | null>(null);
 const isDensityOverlayEnabled = ref(false);
 const densityOverlaySrc = ref<string | null>(null);
@@ -481,13 +478,8 @@ function resetSelectedMask() {
 
 defineExpose({ setSidebarTab, canvasSrc, branchLayerStack })
 
-function getNodePreviewImage(
-  node: { id: string; finalResultThumbnailBase64?: string | null; finalResultBase64?: string | null; blobBase64: string },
-) {
-  return node.finalResultThumbnailBase64
-    || previews.cache.get(node.id)?.url
-    || node.finalResultBase64
-    || node.blobBase64;
+function getNodePreviewImage(node: ImageNode) {
+  return node.finalResultThumbnailBase64 || previews.cache.get(node.id)?.url || '';
 }
 
 const nodesById = computed(() => new Map(store.nodes.map(node => [node.id, node])));
@@ -605,26 +597,6 @@ function buildModificationBox(crop: ModificationBox | null) {
   };
 }
 
-async function createThumbnailDataUrl(sourceDataUrl: string, image?: HTMLImageElement): Promise<string> {
-  const source = image ?? await loadCachedImage(sourceDataUrl);
-  const maxSide = THUMBNAIL_MAX_SIDE;
-  const longestSide = Math.max(source.naturalWidth, source.naturalHeight);
-  if (!Number.isFinite(longestSide) || longestSide <= 0 || longestSide <= maxSide) {
-    return sourceDataUrl;
-  }
-
-  const scale = maxSide / longestSide;
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(source.naturalWidth * scale));
-  canvas.height = Math.max(1, Math.round(source.naturalHeight * scale));
-
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return sourceDataUrl;
-
-  ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
-  return canvasToDataUrl(canvas);
-}
-
 const displayedResolution = computed<Resolution>(() => {
   if (!isAutoResolution.value) return normalizeResolutionForModel(resolution.value, model.value);
   const area = workAreaSize.value;
@@ -675,7 +647,7 @@ watch(activeLineageMaskVersion, async (_, __, onCleanup) => {
     if (stale) return;
     branchLayerStack.value = stack;
     syncSelectedMaskLayer();
-    const stop = previews.render(stack, activeLineageNodes.value);
+    const stop = previews.render(stack);
     onCleanup(() => { stale = true; stop?.(); });
   } catch {
     if (!stale) errorMsg.value = 'Unable to load layers.';
@@ -688,7 +660,7 @@ watch([branchLayerStack, detailSize, isMaskEditorEnabled], ([stack, limit, editi
   previews.clearDetail();
   if (!stack || editing || limit === 2048 || Math.max(stack.documentWidth, stack.documentHeight) <= 2048) return;
   let stop: (() => void) | undefined;
-  const timer = setTimeout(() => { stop = previews.render(stack, activeLineageNodes.value, limit); }, 140);
+  const timer = setTimeout(() => { stop = previews.render(stack, limit); }, 140);
   onCleanup(() => { clearTimeout(timer); stop?.(); });
 });
 
@@ -697,8 +669,8 @@ watch(previewedNodeId, async (id, _, onCleanup) => {
   let stale = false;
   let stop: (() => void) | undefined;
   onCleanup(() => { stale = true; stop?.(); });
-  const stack = await buildBranchLayerStack(store.nodes, id, workspaceName.value, true);
-  if (!stale && id === previewedNodeId.value) stop = previews.render(stack, previewPathNodes.value);
+  const stack = await buildBranchLayerStack(store.nodes, id, workspaceName.value);
+  if (!stale && id === previewedNodeId.value) stop = previews.render(stack);
 });
 
 let _densityTimer: ReturnType<typeof setTimeout> | null = null;
@@ -748,7 +720,7 @@ function resetParentPreviewState() {
 function handleCrop(data: CropData, action: CropConfirmAction = 'replace-primary') {
   const sourceNode = activeImageNode.value;
   errorMsg.value = '';
-  const cropReference = createReferenceAsset(data.base64, 'crop', {
+  const cropReference = createReferenceAsset(data.source, 'crop', {
     sourceUri: sourceNode?.sourceUri ?? null,
     sourceNodeId: sourceNode?.id ?? null,
   });
@@ -764,23 +736,6 @@ function handleCrop(data: CropData, action: CropConfirmAction = 'replace-primary
   }
 
   store.setPrimaryReferenceImage({ ...cropReference, crop: buildModificationBox(data) });
-}
-
-async function compositeImage(baseImg64: string, overlayImg64: string, crop: ModificationBox, mask: LayerMaskPayload | null): Promise<string> {
-  const canvas = document.createElement('canvas');
-  canvas.width = crop.originalWidth;
-  canvas.height = crop.originalHeight;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas ctx null');
-
-  const [baseImg, overlayImg] = await Promise.all([
-    loadCachedImage(baseImg64),
-    mask ? createMaskedLayerCanvas(overlayImg64, crop.w, crop.h, mask) : loadCachedImage(overlayImg64),
-  ]);
-
-  ctx.drawImage(baseImg, 0, 0);
-  ctx.drawImage(overlayImg, crop.x, crop.y, crop.w, crop.h);
-  return canvasToDataUrl(canvas);
 }
 
 function sleep(ms: number) {
@@ -906,6 +861,12 @@ function cancelRetry(event: MouseEvent) {
   applyDraft(draft);
 }
 
+/** The whole active image, as it is displayed. */
+async function wholeImage(stack: BranchLayerStack): Promise<string | Blob> {
+  const [first] = stack.layers;
+  return stack.layers.length === 1 && !first.layerMask ? first.sourceDataUrl : canvasToBlob(await renderStack(stack));
+}
+
 async function generateVariations() {
 
   if (canvasRef.value?.hasActiveSelection) {
@@ -914,15 +875,13 @@ async function generateVariations() {
   }
 
   const activeNode = activeImageNode.value;
-  const generationBaseImage = activeNode && (activeCropData.value || !store.referenceImages.length)
-    ? await fullSizeSource(await currentStack()) : null;
+  const stack = activeNode ? await currentStack() : null;
   if (activeNode !== activeImageNode.value) return;
-  const generationReferences: ReferenceImageAsset[] = store.referenceImages.length === 0 && activeNode && generationBaseImage
-    ? [createReferenceAsset(generationBaseImage, 'implicit-node', {
-        sourceUri: activeNode.sourceUri ?? null,
-        sourceNodeId: activeNode.id,
-      })]
+  const isImplicit = !!stack && !store.referenceImages.length;
+  const generationReferences = isImplicit
+    ? [cloneReferenceAsset(implicitPrimaryReference.value!)]
     : store.referenceImages.map(reference => cloneReferenceAsset(reference));
+  const sources = isImplicit ? [await wholeImage(stack)] : generationReferences.map(reference => reference.dataUrl);
 
   const safeAspectRatio = normalizeAspectRatioForModel(aspectRatio.value, model.value);
   let effectiveResolution = normalizeResolutionForModel(resolution.value, model.value);
@@ -935,13 +894,12 @@ async function generateVariations() {
     resolution.value = effectiveResolution;
   }
 
-  if (isAutoResolution.value && activeNode?.blobBase64) {
+  if (isAutoResolution.value && stack) {
     if (activeCropData.value) {
       const longestSide = Math.max(activeCropData.value.w, activeCropData.value.h);
       effectiveResolution = autoResolutionFromPx(longestSide, model.value);
     } else {
-      const size = branchLayerStack.value;
-      if (size) effectiveResolution = autoResolutionFromPx(Math.max(size.documentWidth, size.documentHeight), model.value);
+      effectiveResolution = autoResolutionFromPx(Math.max(stack.documentWidth, stack.documentHeight), model.value);
     }
   }
 
@@ -951,7 +909,6 @@ async function generateVariations() {
     model: model.value,
     aspectRatio: safeAspectRatio,
     resolution: effectiveResolution,
-    referenceImages: generationReferences.map(reference => reference.dataUrl),
     useSearchGrounding: useSearchGrounding.value,
     thinkingLevel: thinkingLevels.value.length ? thinkingLevel.value : undefined,
   };
@@ -959,7 +916,6 @@ async function generateVariations() {
   const generationWorkspaceId = store.activeWorkspaceId;
   const generationParentId = store.activeNodeId;
   const generationCropData = activeCropData.value;
-  const generationBaseNodeBlob = generationBaseImage;
   const generationPrompt = prompt.value;
   const generationSettings = currentSettings();
   const generationMask = generationCropData && autoMaskRatio.value
@@ -972,7 +928,7 @@ async function generateVariations() {
   // Warn first, compress after approval, then reuse the copies for all variations.
   preparationLabel.value = 'Checking references...';
   const maxSide = ALL_RESOLUTION_STEPS.find(step => step.value === effectiveResolution)!.px;
-  const plans = await planReferences(generationParams.referenceImages ?? [], maxSide ** 2);
+  const plans = await planReferences(sources, maxSide ** 2);
   if (!await confirmReductions(plans, effectiveResolution)) return;
   const heavy = plans.filter(plan => plan.compress);
   const copies = new Map<ReferencePlan, string>();
@@ -982,7 +938,7 @@ async function generateVariations() {
       : 'Compressing image...';
     copies.set(plan, await compressReference(plan));
   }
-  generationParams.referenceImages = plans.map(plan => copies.get(plan) ?? plan.source);
+  generationParams.referenceImages = await Promise.all(plans.map(plan => copies.get(plan) ?? blobToDataUrl(plan.source)));
   preparationLabel.value = '';
   generationProgress.value = { done: 0, total };
 
@@ -993,25 +949,14 @@ async function generateVariations() {
       await sleep(500 * index);
     }
 
-    const resultBase64 = await generateImage(generationParams);
-    const generatedImageSize = await getImageDimensionsFromDataUrl(resultBase64);
-
-    let finalBase64 = resultBase64;
-    let finalImageSize = generatedImageSize;
-
-    if (generationCropData && generationBaseNodeBlob) {
-      finalBase64 = await compositeImage(generationBaseNodeBlob, resultBase64, generationCropData, generationMask);
-      finalImageSize = {
-        width: generationCropData.originalWidth,
-        height: generationCropData.originalHeight,
-      };
-    }
-
-    const finalResultThumbnailBase64 = await createThumbnailDataUrl(finalBase64);
-
-    return store.addNode({
+    const result = await readBlob(await generateImage(generationParams));
+    const generatedImageSize = await measureImage(result);
+    const source = await putBlob(result);
+    const node: ImageNode = {
+      id: crypto.randomUUID(),
       parentId: generationParentId,
-      blobBase64: finalBase64,
+      // A zone is not flattened into a full copy of the document: the branch draws it.
+      blobBase64: generationCropData ? '' : source,
       prompt: generationPrompt,
       model: generationParams.model,
       createdAt: Date.now(),
@@ -1020,11 +965,16 @@ async function generateVariations() {
       modificationBox: buildModificationBox(generationCropData),
       layerMask: generationMask,
       referenceSnapshots: generationReferences,
-      geminiResultBase64: resultBase64,
+      geminiResultBase64: source,
       generatedImageSize,
-      finalImageSize,
-      finalResultThumbnailBase64,
-    }, generationWorkspaceId || undefined);
+      finalImageSize: generationCropData && stack ? { width: stack.documentWidth, height: stack.documentHeight } : generatedImageSize,
+    };
+    const siblings = store.workspaces.find(workspace => workspace.id === generationWorkspaceId)?.nodes ?? [];
+    node.finalResultThumbnailBase64 = await buildBranchLayerStack([...siblings, node], node.id)
+      .then(async branch => blobToDataUrl(await renderSmall(branch, THUMBNAIL_MAX_SIDE)))
+      .catch(() => thumbnailOf(result));
+
+    return store.addNode(node, generationWorkspaceId || undefined);
   };
 
   try {
@@ -1091,42 +1041,26 @@ async function onFileSelected(e: Event) {
   const file = takeFile(e);
   if (!file) return;
 
-  const sourceUri = getFileSourceUri(file);
-  let url: string | undefined;
   try {
     // Snapshot the file so renaming or overwriting it cannot affect this workspace.
     const original = new Blob([await file.arrayBuffer()], { type: file.type });
-    url = URL.createObjectURL(original);
-    const img = new Image();
-    img.src = url;
-    const reader = new FileReader();
-    const dataUrl = new Promise<string>((resolve, reject) => {
-      reader.onload = () => resolve(reader.result as string);
-      reader.onerror = reject;
-      reader.readAsDataURL(original);
-    });
-    const [base64] = await Promise.all([dataUrl, img.decode()]);
-    const imageSize = { width: img.naturalWidth, height: img.naturalHeight };
-    const thumbnail = await createThumbnailDataUrl(base64, img);
-
+    const { blob: thumbnail, width, height } = await scaleImage(original);
     store.addNode({
       parentId: store.activeNodeId,
-      blobBase64: base64,
+      blobBase64: await putBlob(original),
       prompt: 'Media Upload',
       model: 'Local',
       createdAt: Date.now(),
-      sourceUri,
+      sourceUri: getFileSourceUri(file),
       modificationBox: null,
       referenceSnapshots: [],
       geminiResultBase64: null,
-      generatedImageSize: imageSize,
-      finalImageSize: imageSize,
-      finalResultThumbnailBase64: thumbnail,
-    }, undefined, original);
+      generatedImageSize: { width, height },
+      finalImageSize: { width, height },
+      finalResultThumbnailBase64: await blobToDataUrl(thumbnail),
+    });
   } catch {
     errorMsg.value = 'Unable to load this image.';
-  } finally {
-    if (url) URL.revokeObjectURL(url);
   }
 }
 
@@ -1134,19 +1068,11 @@ function triggerRefUpload() {
   refFileInput.value?.click();
 }
 
-function onRefFileSelected(e: Event) {
+async function onRefFileSelected(e: Event) {
   const file = takeFile(e);
-  if (!file) return;
-
-  const reader = new FileReader();
-  const sourceUri = getFileSourceUri(file);
-  reader.onload = (loadEvent) => {
-    const base64 = loadEvent.target?.result as string;
-    if (store.referenceImages.length < 14) {
-      store.addReferenceImage(createReferenceAsset(base64, 'upload', { sourceUri }));
-    }
-  };
-  reader.readAsDataURL(file);
+  if (!file || store.referenceImages.length >= 14) return;
+  const source = await putBlob(new Blob([await file.arrayBuffer()], { type: file.type }));
+  store.addReferenceImage(createReferenceAsset(source, 'upload', { sourceUri: getFileSourceUri(file) }));
 }
 
 function rangeFillStyle(value: number, min: number, max: number): Record<string, string> {
@@ -1669,7 +1595,6 @@ watch(() => store.activeNodeId, () => {
                   class="w-full h-full object-contain opacity-90" />
                 <ScaledImage v-else
                   :source="displayedPrimaryReference.dataUrl"
-                  :track-key="`ws:${store.activeWorkspaceId}:ref:0`"
                   :title="displayedPrimaryReference.sourceUri || displayedPrimaryReference.kind"
                   class="w-full h-full object-contain opacity-90" />
               </div>
@@ -1696,7 +1621,7 @@ watch(() => store.activeNodeId, () => {
               v-for="(img, idx) in secondaryReferences"
               :key="img.id"
               class="relative shrink-0 w-16 h-16 rounded border border-border group">
-              <ScaledImage :source="img.dataUrl" :track-key="`ws:${store.activeWorkspaceId}:ref:${idx + 1}`" :title="img.sourceUri || img.kind" class="w-full h-full object-cover rounded opacity-80" />
+              <ScaledImage :source="img.dataUrl" :title="img.sourceUri || img.kind" class="w-full h-full object-cover rounded opacity-80" />
               <button
                 @click="store.removeReferenceImage(idx + 1)"
                 class="absolute -top-2 -right-2 bg-surface hover:bg-red-500/20 text-red-500 rounded-full p-1 opacity-0 group-hover:opacity-100 transition-opacity">

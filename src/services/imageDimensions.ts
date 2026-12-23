@@ -1,7 +1,5 @@
 import type { ImageDimensions, ImageNode } from '../stores/appStore';
-
-const IMAGE_SIZE_CACHE_MAX = 80;
-const imageSizeCache = new Map<string, Promise<ImageDimensions>>();
+import { readBlob } from './blobStore';
 
 function cloneImageSize(size: ImageDimensions | null | undefined): ImageDimensions | null {
   if (!size) return null;
@@ -17,44 +15,32 @@ export function formatImageSize(size: ImageDimensions | null | undefined): strin
   return `${size.width} x ${size.height}`;
 }
 
-export async function getImageDimensionsFromDataUrl(dataUrl: string | null | undefined): Promise<ImageDimensions | null> {
-  if (!dataUrl) return null;
-
-  const existing = imageSizeCache.get(dataUrl);
-  if (existing) {
-    imageSizeCache.delete(dataUrl);
-    imageSizeCache.set(dataUrl, existing);
-    const size = await existing;
-    return cloneImageSize(size);
-  }
-
-  const promise = new Promise<ImageDimensions>((resolve, reject) => {
+/** Reads the size without decoding the pixels. */
+export async function measureImage(source: string | Blob | null | undefined): Promise<ImageDimensions | null> {
+  if (!source) return null;
+  const url = URL.createObjectURL(await readBlob(source));
+  try {
     const img = new Image();
-    img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
-    img.onerror = () => reject(new Error('Unable to decode image dimensions.'));
-    img.src = dataUrl;
-  });
-
-  imageSizeCache.set(dataUrl, promise);
-
-  if (imageSizeCache.size > IMAGE_SIZE_CACHE_MAX) {
-    const oldest = imageSizeCache.keys().next().value;
-    if (oldest !== undefined) imageSizeCache.delete(oldest);
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = () => reject(new Error('Unable to read this image.'));
+      img.src = url;
+    });
+    return { width: img.naturalWidth, height: img.naturalHeight };
+  } finally {
+    URL.revokeObjectURL(url);
   }
-
-  const size = await promise;
-  return cloneImageSize(size);
 }
 
 export async function resolveNodeGeneratedImageSize(node: ImageNode | null | undefined): Promise<ImageDimensions | null> {
   if (!node) return null;
   if (node.generatedImageSize) return cloneImageSize(node.generatedImageSize);
-  if (node.geminiResultBase64) return getImageDimensionsFromDataUrl(node.geminiResultBase64);
+  if (node.geminiResultBase64) return measureImage(node.geminiResultBase64);
   return resolveNodeFinalImageSize(node);
 }
 
 export async function resolveNodeFinalImageSize(node: ImageNode | null | undefined): Promise<ImageDimensions | null> {
   if (!node) return null;
   if (node.finalImageSize) return cloneImageSize(node.finalImageSize);
-  return getImageDimensionsFromDataUrl(node.finalResultBase64 || node.blobBase64);
+  return measureImage(node.finalResultBase64 || node.blobBase64);
 }

@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue';
-import { Image as ImageIcon, Loader2, Pencil, Plus, Trash2, X } from 'lucide-vue-next';
+import { Image as ImageIcon, Pencil, Plus, Trash2, X } from 'lucide-vue-next';
 import { useAppStore } from '../stores/appStore';
-import { resolveBlobSafe } from '../services/blobStore';
 
 const emit = defineEmits<{ close: [] }>();
 const store = useAppStore();
@@ -11,10 +10,6 @@ const nameInput = ref<HTMLInputElement[]>([]);
 const editingId = ref<string | null>(null);
 const draftName = ref('');
 const deletingId = ref<string | null>(null);
-const openingId = ref<string | null>(null);
-const failedId = ref<string | null>(null);
-// Small images have no separate thumbnail: their original is stored alone.
-const originals = ref<Record<string, string>>({});
 
 const projects = computed(() => store.workspaces.map(ws => {
   const cover = ws.nodes.find(node => node.id === ws.activeNodeId) ?? ws.nodes[ws.nodes.length - 1];
@@ -23,16 +18,13 @@ const projects = computed(() => store.workspaces.map(ws => {
     name: ws.name,
     count: ws.nodes.length,
     lastUsed: ws.nodes.reduce((latest, node) => Math.max(latest, node.createdAt), ws.createdAt),
-    cover,
-    thumbnail: cover ? cover.finalResultThumbnailBase64 || originals.value[cover.id] : '',
+    thumbnail: cover?.finalResultThumbnailBase64,
   };
 }).sort((a, b) => b.lastUsed - a.lastUsed));
 
-onMounted(async () => {
+onMounted(() => {
   dialog.value?.showModal();
-  for (const { cover, thumbnail } of projects.value) {
-    if (cover && !thumbnail) originals.value[cover.id] = await resolveBlobSafe(cover.finalResultBase64 ?? cover.blobBase64);
-  }
+  for (const ws of store.workspaces) void store.fillThumbnails(ws);
 });
 
 function formatDate(timestamp: number) {
@@ -43,14 +35,9 @@ function close() {
   dialog.value?.close();
 }
 
-async function openProject(id: string) {
-  if (openingId.value) return;
-  failedId.value = null;
-  openingId.value = id;
-  if (id !== store.activeWorkspaceId) await store.setActiveWorkspace(id);
-  openingId.value = null;
-  if (store.activeWorkspaceId === id) close();
-  else failedId.value = id;
+function openProject(id: string) {
+  store.setActiveWorkspace(id);
+  close();
 }
 
 function createProject() {
@@ -101,14 +88,11 @@ function deleteProject(id: string) {
         <li v-for="project in projects" :key="project.id" :data-project-id="project.id"
           class="relative overflow-hidden rounded-xl border bg-background transition-colors"
           :class="project.id === store.activeWorkspaceId ? 'border-primary' : 'border-border hover:border-text-muted/60'">
-          <button type="button" :aria-label="`Open ${project.name}`" :disabled="!!openingId"
+          <button type="button" :aria-label="`Open ${project.name}`"
             :autofocus="project.id === store.activeWorkspaceId" @click="openProject(project.id)"
             class="relative flex aspect-[3/2] w-full items-center justify-center bg-black/40 -outline-offset-2 focus-visible:outline-2 focus-visible:outline-primary">
             <img v-if="project.thumbnail" :src="project.thumbnail" alt="" draggable="false" class="size-full object-contain" />
             <ImageIcon v-else :size="28" class="text-text-muted/40" />
-            <span v-if="openingId === project.id" class="absolute inset-0 flex items-center justify-center bg-black/60">
-              <Loader2 :size="26" class="animate-spin text-primary" />
-            </span>
           </button>
 
           <div class="flex items-center gap-1 border-t border-border py-2.5 pl-3 pr-1.5">
@@ -117,8 +101,7 @@ function deleteProject(id: string) {
                 @keydown.enter.prevent="commitRename" @keydown.esc.prevent.stop="editingId = null" @blur="commitRename"
                 class="-ml-1.5 block h-5 w-[calc(100%+0.375rem)] select-text rounded bg-surface px-1.5 text-sm font-medium outline outline-primary" />
               <p v-else class="truncate text-sm font-medium" :title="project.name">{{ project.name }}</p>
-              <p v-if="failedId === project.id" class="mt-0.5 text-xs text-red-400">This project could not be opened.</p>
-              <p v-else class="mt-0.5 text-xs text-text-muted">
+              <p class="mt-0.5 text-xs text-text-muted">
                 {{ project.count }} {{ project.count === 1 ? 'image' : 'images' }} · {{ formatDate(project.lastUsed) }}
               </p>
             </div>

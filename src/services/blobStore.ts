@@ -1,77 +1,54 @@
-import { createStore, get, set, del, keys } from 'idb-keyval';
+import { createStore, del, delMany, get, set, update } from 'idb-keyval';
 
+// An image field holds a data URL or a `$blob:<id>` ref. Heavy images are refs: they stay on disk until something
+// needs their bytes, so a project opens at once whatever its size.
 const blobIdb = createStore('boldbrush-blobs', 'blobs');
 const BLOB_PREFIX = '$blob:';
-
-// Last stored value per field. A ref is reused only while the value is the same.
-const storedRefs = new Map<string, { ref: string; source: string | Blob }>();
-// Refs of older values, deleted once saved metadata no longer uses them.
-const replacedRefs = new Set<string>();
+const TRASH_KEY = 'boldbrush_trash';
 
 export function isBlobRef(value: string | null | undefined): boolean {
   return typeof value === 'string' && value.startsWith(BLOB_PREFIX);
 }
 
-export async function storeBlob(trackKey: string, source: string | Blob): Promise<string> {
-  // A value that was not loaded yet is already stored.
-  if (typeof source === 'string' && isBlobRef(source)) return source;
+const idOf = (ref: string) => ref.slice(BLOB_PREFIX.length);
 
-  const existing = storedRefs.get(trackKey);
-  if (existing?.source === source) return existing.ref;
-
+export async function putBlob(blob: Blob): Promise<string> {
   const id = crypto.randomUUID();
-  const blob = typeof source === 'string' ? await (await fetch(source)).blob() : source;
   await set(id, blob, blobIdb);
-
-  const ref = `${BLOB_PREFIX}${id}`;
-  storedRefs.set(trackKey, { ref, source });
-  if (existing) replacedRefs.add(existing.ref);
-  return ref;
+  return `${BLOB_PREFIX}${id}`;
 }
 
-export async function resolveBlob(value: string): Promise<string> {
-  if (!isBlobRef(value)) return value;
-  const id = value.slice(BLOB_PREFIX.length);
-  const blob = await get<Blob>(id, blobIdb);
-  if (!blob) throw new Error(`Blob not found: ${id}`);
-  return new Promise<string>((resolve, reject) => {
+export async function readBlob(source: string | Blob): Promise<Blob> {
+  if (typeof source !== 'string') return source;
+  if (!isBlobRef(source)) return (await fetch(source)).blob();
+  const blob = await get<Blob>(idOf(source), blobIdb);
+  if (!blob) throw new Error('This image is missing from the project storage.');
+  return blob;
+}
+
+export function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onloadend = () => resolve(reader.result as string);
-    reader.onerror = reject;
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(reader.error);
     reader.readAsDataURL(blob);
   });
 }
 
-// Bytes of a loaded value, read from disk when they were saved instead of decoding the data URL.
-export async function storedBlob(trackKey: string, source: string): Promise<Blob> {
-  const stored = storedRefs.get(trackKey);
-  if (stored?.source instanceof Blob) return stored.source;
-  const saved = stored?.source === source ? await get<Blob>(stored.ref.slice(BLOB_PREFIX.length), blobIdb) : undefined;
-  return saved ?? (await fetch(source)).blob();
+export async function readDataUrl(source: string): Promise<string> {
+  return isBlobRef(source) ? blobToDataUrl(await readBlob(source)) : source;
 }
 
-export async function resolveBlobSafe(value: string | null | undefined): Promise<string> {
-  if (!value) return '';
-  if (!isBlobRef(value)) return value;
-  try {
-    return await resolveBlob(value);
-  } catch {
-    return '';
-  }
-}
+// Fields still held as data URLs (an edited mask). A save writes them again only when they changed.
+const written = new Map<string, { ref: string; source: string }>();
 
-export function trackExistingRef(trackKey: string, ref: string, source: string | Blob) {
-  if (isBlobRef(ref)) {
-    storedRefs.set(trackKey, { ref, source });
-  }
-}
-
-export async function deleteBlobRefs(refs: string[]): Promise<void> {
-  const ids = refs.filter(r => isBlobRef(r)).map(r => r.slice(BLOB_PREFIX.length));
-  await Promise.all(ids.map(id => del(id, blobIdb)));
-  for (const [key, val] of storedRefs) {
-    if (refs.includes(val.ref)) storedRefs.delete(key);
-  }
+export async function storeBlob(trackKey: string, source: string): Promise<string> {
+  if (isBlobRef(source)) return source;
+  const existing = written.get(trackKey);
+  if (existing?.source === source) return existing.ref;
+  const ref = await putBlob(await readBlob(source));
+  written.set(trackKey, { ref, source });
+  return ref;
 }
 
 export function collectBlobRefs(value: unknown, refs = new Set<string>()): Set<string> {
@@ -83,24 +60,15 @@ export function collectBlobRefs(value: unknown, refs = new Set<string>()): Set<s
   return refs;
 }
 
-// Values that were never loaded are not tracked, so a deleted project must hand over its refs.
-export function discardBlobRefs(refs: Iterable<string>) {
-  for (const ref of refs) replacedRefs.add(ref);
+/** Frees what a save no longer uses, but only at the next start: a cancelled Retry can still bring it back. */
+export async function trashRefs(refs: string[]): Promise<void> {
+  if (refs.length) await update<string[]>(TRASH_KEY, (trash = []) => [...new Set([...trash, ...refs])]);
 }
 
-// Call only after metadata using `liveRefs` is saved. Deletes the blobs of replaced or removed values.
-export async function releaseUnusedBlobs(liveRefs: Set<string>): Promise<void> {
-  const unused = [...replacedRefs].filter(ref => !liveRefs.has(ref));
-  // A ref still in the saved metadata may be freed by the next save.
-  for (const ref of unused) replacedRefs.delete(ref);
-  for (const { ref } of storedRefs.values()) {
-    if (!liveRefs.has(ref)) unused.push(ref);
-  }
-  await deleteBlobRefs(unused);
-}
-
-export async function cleanupOrphanBlobs(validRefs: Set<string>): Promise<void> {
-  const allKeys = await keys(blobIdb) as string[];
-  const orphans = allKeys.filter(key => !validRefs.has(`${BLOB_PREFIX}${key}`));
-  await Promise.all(orphans.map(key => del(key, blobIdb)));
+/** Deletes only refs that were trashed on purpose. An unknown blob is kept: it may be work to recover. */
+export async function emptyTrash(liveRefs: Set<string>): Promise<void> {
+  const trash = await get<string[]>(TRASH_KEY);
+  if (!trash?.length) return;
+  await delMany(trash.filter(ref => !liveRefs.has(ref)).map(idOf), blobIdb);
+  await del(TRASH_KEY);
 }

@@ -1,8 +1,53 @@
 import { onScopeDispose, shallowReactive, shallowRef } from 'vue';
 import type { BranchLayerStack } from './layerExport';
 import type { PreviewJob } from '../workers/preview.worker';
-import { importedBlob, type ImageNode } from '../stores/appStore';
-import { canvasToDataUrl, renderLayerComposite } from './layerRendering';
+import { readBlob } from './blobStore';
+import { renderLayerComposite } from './layerRendering';
+
+type Layers = BranchLayerStack['layers'];
+
+function fit(stack: BranchLayerStack, limit: number) {
+  const scale = Math.min(1, limit / Math.max(stack.documentWidth, stack.documentHeight));
+  return {
+    scale,
+    width: Math.max(1, Math.round(stack.documentWidth * scale)),
+    height: Math.max(1, Math.round(stack.documentHeight * scale)),
+  };
+}
+
+function toJobLayers(layers: Layers, scale: number, save: (layer: Layers[number]) => boolean): Promise<PreviewJob['layers']> {
+  return Promise.all(layers.map(async layer => ({
+    id: layer.nodeId,
+    left: Math.round(layer.left * scale),
+    top: Math.round(layer.top * scale),
+    width: Math.max(1, Math.round(layer.width * scale)),
+    height: Math.max(1, Math.round(layer.height * scale)),
+    image: await readBlob(layer.sourceDataUrl),
+    mask: layer.layerMask?.dataUrl ? await readBlob(layer.layerMask.dataUrl) : undefined,
+    save: save(layer),
+  })));
+}
+
+const createWorker = () => new Worker(new URL('../workers/preview.worker.ts', import.meta.url), { type: 'module' });
+
+/** One small picture of a branch, away from the interface. Used for thumbnails. */
+export async function renderSmall(stack: BranchLayerStack, limit: number): Promise<Blob> {
+  const { scale, width, height } = fit(stack, limit);
+  const layers = await toJobLayers(stack.layers, scale, layer => layer.nodeId === stack.activeNodeId);
+  const worker = createWorker();
+  try {
+    return await new Promise<Blob>((resolve, reject) => {
+      worker.onerror = () => reject(new Error('Preview worker unavailable.'));
+      worker.onmessage = ({ data }) => {
+        if (data.blob) resolve(data.blob);
+        else if (data.error) reject(new Error('Unable to draw this image.'));
+      };
+      worker.postMessage({ width, height, zoom: false, type: 'image/webp', layers } satisfies PreviewJob);
+    });
+  } finally {
+    worker.terminate();
+  }
+}
 
 // A cached frame is also the starting point for the next edit, never an export source.
 export function useLayerPreviews(activeId: () => string | null) {
@@ -20,11 +65,9 @@ export function useLayerPreviews(activeId: () => string | null) {
   function clear() { clearDetail(); for (const id of cache.keys()) drop(id); }
   onScopeDispose(clear);
 
-  function render(stack: BranchLayerStack, nodes: ImageNode[], limit = 2048) {
+  function render(stack: BranchLayerStack, limit = 2048) {
     const { layers, documentWidth, documentHeight, activeNodeId } = stack;
-    const scale = Math.min(1, limit / Math.max(documentWidth, documentHeight));
-    const width = Math.max(1, Math.round(documentWidth * scale));
-    const height = Math.max(1, Math.round(documentHeight * scale));
+    const { scale, width, height } = fit(stack, limit);
     const zoom = limit > 2048;
     let key = `${width}x${height}`;
     const keys = new Map<string, string>();
@@ -43,14 +86,6 @@ export function useLayerPreviews(activeId: () => string | null) {
       }
     });
     if (start === layers.length) return;
-    const job: PreviewJob = { width, height, zoom, base, layers: layers.slice(start).map((layer, i) => ({
-      id: layer.nodeId,
-      left: Math.round(layer.left * scale), top: Math.round(layer.top * scale),
-      width: Math.max(1, Math.round(layer.width * scale)), height: Math.max(1, Math.round(layer.height * scale)),
-      image: (layer.kind !== 'patch' && importedBlob(nodes[start + i])) || layer.sourceDataUrl,
-      mask: layer.layerMask?.dataUrl,
-      save: layer.nodeId === activeNodeId || (!zoom && layer.index >= layers.length - 12),
-    })) };
     let cancelled = false;
     let worker: Worker | undefined;
     async function save(id: string, blob: Blob) {
@@ -87,8 +122,11 @@ export function useLayerPreviews(activeId: () => string | null) {
         canvas.toBlob(blob => { if (blob) void save(activeNodeId, blob); });
       }
     }
-    try {
-      worker = new Worker(new URL('../workers/preview.worker.ts', import.meta.url), { type: 'module' });
+    async function run() {
+      const pending = await toJobLayers(layers.slice(start), scale, layer =>
+        layer.nodeId === activeNodeId || (!zoom && layer.index >= layers.length - 12));
+      if (cancelled) return;
+      worker = createWorker();
       worker.onerror = fallback;
       worker.onmessage = ({ data }) => {
         if (data.error) return fallback();
@@ -96,16 +134,10 @@ export function useLayerPreviews(activeId: () => string | null) {
         if (data.detail) detail.value = data.detail;
         else void save(data.id, data.blob);
       };
-      worker.postMessage(job);
-    } catch {
-      void fallback();
+      worker.postMessage({ width, height, zoom, base, layers: pending } satisfies PreviewJob);
     }
+    run().catch(fallback);
     return () => { cancelled = true; worker?.terminate(); };
   }
   return { cache, render, clear, detail, clearDetail };
-}
-
-export async function fullSizeSource(stack: BranchLayerStack) {
-  if (stack.layers.length === 1 && !stack.layers[0].layerMask) return stack.rootCompositeDataUrl;
-  return canvasToDataUrl(await renderLayerComposite(stack.layers, stack.documentWidth, stack.documentHeight));
 }

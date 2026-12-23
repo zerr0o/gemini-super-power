@@ -58,20 +58,15 @@ function shorten(value: string | null, max = 72) {
   return `${value.slice(0, max - 3)}...`;
 }
 
-function referenceImage(reference: typeof referenceSnapshots.value[number], index: number) {
-  if (reference.dataUrl) return { source: reference.dataUrl, trackKey: `${activeImageNode.value?.id}:ref:${index}` };
+function referenceImage(reference: typeof referenceSnapshots.value[number]) {
+  if (reference.dataUrl) return { source: reference.dataUrl };
   const sourceNode = store.nodes.find(node => node.id === reference.sourceNodeId);
-  return {
-    source: sourceNode?.blobBase64,
-    trackKey: `${sourceNode?.id}:blob`,
-    placeholder: sourceNode?.finalResultThumbnailBase64,
-  };
+  return { source: sourceNode?.blobBase64, placeholder: sourceNode?.finalResultThumbnailBase64 };
 }
 
 function isLegacyNode() {
   const node = activeImageNode.value;
-  if (!node) return false;
-  return !!node.parentId && (!node.modificationBox || !node.finalResultBase64);
+  return !!node?.parentId && node.model !== 'Local' && !node.geminiResultBase64;
 }
 
 function clearMessages() {
@@ -212,7 +207,7 @@ async function exportPsd() {
           <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div class="rounded-xl border border-border bg-background/60 overflow-hidden">
               <div class="aspect-[4/3] bg-black flex items-center justify-center">
-                <img :src="preview || activeImageNode.finalResultThumbnailBase64 || activeImageNode.blobBase64" class="w-full h-full object-contain" />
+                <img :src="preview || activeImageNode.finalResultThumbnailBase64 || undefined" class="w-full h-full object-contain" />
               </div>
               <div class="p-3">
                 <p class="text-xs uppercase tracking-[0.2em] text-textMuted">Final Output</p>
@@ -226,7 +221,6 @@ async function exportPsd() {
                 <ScaledImage
                   v-if="activeImageNode.geminiResultBase64"
                   :source="activeImageNode.geminiResultBase64"
-                  :track-key="`${activeImageNode.id}:gemini`"
                   class="w-full h-full object-contain" />
                 <div v-else class="text-xs text-textMuted px-4 text-center">No raw Gemini patch stored for this node.</div>
               </div>
@@ -242,7 +236,6 @@ async function exportPsd() {
                 <ScaledImage
                   v-if="rootNode"
                   :source="rootNode.blobBase64"
-                  :track-key="`${rootNode.id}:blob`"
                   :placeholder="rootNode.finalResultThumbnailBase64"
                   class="w-full h-full object-contain" />
                 <div v-else class="text-xs text-textMuted px-4 text-center">No root node available.</div>
@@ -386,11 +379,11 @@ async function exportPsd() {
 
         <div v-if="referenceSnapshots.length > 0" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           <div
-            v-for="(reference, index) in referenceSnapshots"
+            v-for="reference in referenceSnapshots"
             :key="reference.id"
             class="rounded-xl border border-border bg-background/60 overflow-hidden">
             <div class="aspect-[4/3] bg-black flex items-center justify-center">
-              <ScaledImage v-if="referenceImage(reference, index).source" v-bind="referenceImage(reference, index)" class="w-full h-full object-contain" />
+              <ScaledImage v-if="referenceImage(reference).source || referenceImage(reference).placeholder" v-bind="referenceImage(reference)" class="w-full h-full object-contain" />
               <div v-else class="text-xs text-textMuted px-4 text-center">Preview unavailable.</div>
             </div>
             <div class="p-3 text-sm flex flex-col gap-2">

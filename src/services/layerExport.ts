@@ -1,5 +1,7 @@
 import type { ImageNode, ReferenceImageAsset } from '../stores/appStore';
-import { canvasToDataUrl, createMaskCanvas, createMaskedLayerCanvas, loadCachedImage, renderLayerComposite } from './layerRendering';
+import { readDataUrl } from './blobStore';
+import { measureImage } from './imageDimensions';
+import { canvasToDataUrl, createMaskCanvas, createMaskedLayerCanvas, renderLayerComposite } from './layerRendering';
 import type { PsdLayerInput, PsdWorkerInput } from './psdBinaryHelpers';
 import { toBase64 as psdToBase64, assemblePsd } from './psdBinaryHelpers';
 
@@ -24,7 +26,6 @@ export interface BranchLayer {
   modificationBox: ImageNode['modificationBox'];
   layerMask: ImageNode['layerMask'];
   references: ReferenceImageAsset[];
-  finalResultDataUrl: string;
   geminiResultDataUrl: string | null;
 }
 
@@ -34,8 +35,6 @@ export interface BranchLayerStack {
   rootNodeId: string;
   documentWidth: number;
   documentHeight: number;
-  finalCompositeDataUrl: string;
-  rootCompositeDataUrl: string;
   layers: BranchLayer[];
 }
 
@@ -83,25 +82,20 @@ function normalizeLayerBounds(
   docHeight: number,
 ): Pick<BranchLayer, 'kind' | 'left' | 'top' | 'width' | 'height' | 'sourceDataUrl'> {
   const box = node.modificationBox;
-  const hasPatch = !!box && !!node.geminiResultBase64;
 
-  if (hasPatch && box) {
-    const left = Math.max(0, Math.min(docWidth, Math.round(box.x)));
-    const top = Math.max(0, Math.min(docHeight, Math.round(box.y)));
-    const right = Math.max(left, Math.min(docWidth, Math.round(box.x + box.w)));
-    const bottom = Math.max(top, Math.min(docHeight, Math.round(box.y + box.h)));
+  if (box && node.geminiResultBase64) {
+    // A zone keeps the coordinates of the document it was drawn on, which may have been enlarged since.
+    const scaleX = docWidth / (box.originalWidth || docWidth);
+    const scaleY = docHeight / (box.originalHeight || docHeight);
+    const left = Math.max(0, Math.min(docWidth, Math.round(box.x * scaleX)));
+    const top = Math.max(0, Math.min(docHeight, Math.round(box.y * scaleY)));
+    const right = Math.max(left, Math.min(docWidth, Math.round((box.x + box.w) * scaleX)));
+    const bottom = Math.max(top, Math.min(docHeight, Math.round((box.y + box.h) * scaleY)));
     const width = right - left;
     const height = bottom - top;
 
     if (width > 0 && height > 0) {
-      return {
-        kind: 'patch',
-        left,
-        top,
-        width,
-        height,
-        sourceDataUrl: node.geminiResultBase64!,
-      };
+      return { kind: 'patch', left, top, width, height, sourceDataUrl: node.geminiResultBase64 };
     }
   }
 
@@ -132,38 +126,10 @@ export function buildNodeLineage(nodes: ImageNode[], activeNodeId: string | null
   return lineage.reverse();
 }
 
-async function rasterizeDataUrl(
-  dataUrl: string,
-  width?: number,
-  height?: number,
-): Promise<{
-  width: number;
-  height: number;
-  rgba: Uint8ClampedArray;
-  pngDataUrl: string;
-}> {
-  const img = await loadCachedImage(dataUrl);
-  const targetWidth = Math.max(1, Math.round(width ?? img.naturalWidth));
-  const targetHeight = Math.max(1, Math.round(height ?? img.naturalHeight));
-
-  const canvas = document.createElement('canvas');
-  canvas.width = targetWidth;
-  canvas.height = targetHeight;
-
+function pixelsOf(canvas: HTMLCanvasElement): ArrayBuffer {
   const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('Canvas context unavailable during export.');
-  }
-
-  ctx.clearRect(0, 0, targetWidth, targetHeight);
-  ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-
-  return {
-    width: targetWidth,
-    height: targetHeight,
-    rgba: ctx.getImageData(0, 0, targetWidth, targetHeight).data,
-    pngDataUrl: await canvasToDataUrl(canvas),
-  };
+  if (!ctx) throw new Error('Canvas context unavailable during export.');
+  return ctx.getImageData(0, 0, canvas.width, canvas.height).data.buffer as ArrayBuffer;
 }
 
 async function rasterizeMask(
@@ -237,31 +203,27 @@ async function preparePsdInput(stack: BranchLayerStack): Promise<PsdWorkerInput>
   const layerInputs: PsdLayerInput[] = [];
 
   for (const layer of stack.layers) {
-    const sourceRaster = await rasterizeDataUrl(layer.sourceDataUrl, layer.width, layer.height);
+    const source = await createMaskedLayerCanvas(layer.sourceDataUrl, layer.width, layer.height, null);
     const maskRaster = layer.layerMask ? await rasterizeMask(layer) : null;
 
     layerInputs.push({
       name: sanitizeSegment(layer.name, `Layer ${layer.index}`),
       left: layer.left,
       top: layer.top,
-      width: sourceRaster.width,
-      height: sourceRaster.height,
-      rgba: sourceRaster.rgba.buffer as ArrayBuffer,
+      width: source.width,
+      height: source.height,
+      rgba: pixelsOf(source),
       maskGrayscale: maskRaster ? maskRaster.grayscale.buffer as ArrayBuffer : null,
     });
   }
 
-  const compositeRaster = await rasterizeDataUrl(
-    stack.finalCompositeDataUrl,
-    stack.documentWidth,
-    stack.documentHeight,
-  );
+  const composite = await renderStack(stack);
 
   return {
     layers: layerInputs,
-    compositeRgba: compositeRaster.rgba.buffer as ArrayBuffer,
-    compositeWidth: compositeRaster.width,
-    compositeHeight: compositeRaster.height,
+    compositeRgba: pixelsOf(composite),
+    compositeWidth: composite.width,
+    compositeHeight: composite.height,
     documentWidth: stack.documentWidth,
     documentHeight: stack.documentHeight,
   };
@@ -295,69 +257,57 @@ async function writePsdInWorker(stack: BranchLayerStack): Promise<string> {
   }
 }
 
-async function buildStack(nodes: ImageNode[], activeNodeId: string | null, workspaceName: string, preview = false): Promise<BranchLayerStack> {
+/** The branch down to a node, as layers. Reads no pixels: exports render it with `renderStack`. */
+export async function buildBranchLayerStack(
+  nodes: ImageNode[],
+  activeNodeId: string | null,
+  workspaceName = 'workspace',
+): Promise<BranchLayerStack> {
   const lineage = buildNodeLineage(nodes, activeNodeId);
   if (lineage.length === 0) {
     throw new Error('Select a node before exporting its layer stack.');
   }
 
   const rootNode = lineage[0];
-  const activeNode = lineage[lineage.length - 1];
-  const root = rootNode.finalImageSize ?? await loadCachedImage(resolveFinalResult(rootNode));
-  const documentWidth = root.width;
-  const documentHeight = root.height;
+  // The document takes the size of its first image, until a step enlarges it or starts again on a transparent background.
+  const documentNode = [...lineage].reverse().find(node => node.isUpscale || node.isTransparent) ?? rootNode;
+  const size = documentNode.finalImageSize ?? await measureImage(resolveFinalResult(documentNode));
+  if (!size) throw new Error('Unable to read the size of this image.');
+  const { width: documentWidth, height: documentHeight } = size;
 
-  const layers = lineage.map((node, index) => {
+  const base = Math.max(0, lineage.map(node => !!node.isTransparent).lastIndexOf(true));
+  const layers = lineage.slice(base).map((node, index) => {
     const bounds = normalizeLayerBounds(node, documentWidth, documentHeight);
-    const references = (node.referenceSnapshots ?? []).map(reference => ({ ...reference }));
 
     return {
       index,
       nodeId: node.id,
       parentId: node.parentId,
       name: buildLayerName(index, bounds.kind),
-      kind: bounds.kind,
-      left: bounds.left,
-      top: bounds.top,
-      width: bounds.width,
-      height: bounds.height,
-      sourceDataUrl: bounds.sourceDataUrl,
+      ...bounds,
       prompt: node.prompt,
       model: node.model,
       createdAt: node.createdAt,
       sourceUri: node.sourceUri ?? null,
       modificationBox: node.modificationBox ?? null,
       layerMask: node.layerMask ?? null,
-      references,
-      finalResultDataUrl: resolveFinalResult(node),
+      references: (node.referenceSnapshots ?? []).map(reference => ({ ...reference })),
       geminiResultDataUrl: node.geminiResultBase64 ?? null,
     } satisfies BranchLayer;
   });
 
-  // Interactive views render their own previews. Never encode the full document for metadata.
-  const finalCompositeDataUrl = preview
-    ? resolveFinalResult(activeNode)
-    : await canvasToDataUrl(await renderLayerComposite(layers, documentWidth, documentHeight));
-
   return {
     workspaceName,
-    activeNodeId: activeNode.id,
+    activeNodeId: lineage[lineage.length - 1].id,
     rootNodeId: rootNode.id,
     documentWidth,
     documentHeight,
-    finalCompositeDataUrl,
-    rootCompositeDataUrl: resolveFinalResult(rootNode),
     layers,
   };
 }
 
-export async function buildBranchLayerStack(
-  nodes: ImageNode[],
-  activeNodeId: string | null,
-  workspaceName = 'workspace',
-  preview = false,
-): Promise<BranchLayerStack> {
-  return buildStack(nodes, activeNodeId, workspaceName, preview);
+export function renderStack(stack: BranchLayerStack, lastLayer = stack.layers.length - 1): Promise<HTMLCanvasElement> {
+  return renderLayerComposite(stack.layers.slice(0, lastLayer + 1), stack.documentWidth, stack.documentHeight);
 }
 
 export async function buildLayerExportBundle(
@@ -365,18 +315,18 @@ export async function buildLayerExportBundle(
   activeNodeId: string | null,
   workspaceName = 'workspace',
 ): Promise<BranchLayerExportBundle> {
-  const stack = await buildStack(nodes, activeNodeId, workspaceName);
+  const stack = await buildBranchLayerStack(nodes, activeNodeId, workspaceName);
   const folderStem = sanitizeSegment(`${workspaceName}-${stack.activeNodeId}`, 'layer-export');
   const files: BranchLayerExportBundle['files'] = [];
 
   files.push({
     relativePath: 'root/root.png',
-    contents: stack.rootCompositeDataUrl,
+    contents: await readDataUrl(stack.layers[0].sourceDataUrl),
     encoding: 'data-url',
   });
   files.push({
     relativePath: 'final/final.png',
-    contents: stack.finalCompositeDataUrl,
+    contents: await canvasToDataUrl(await renderStack(stack)),
     encoding: 'data-url',
   });
 
@@ -402,14 +352,14 @@ export async function buildLayerExportBundle(
     });
     files.push({
       relativePath: finalFile,
-      contents: layer.finalResultDataUrl,
+      contents: layer.kind === 'patch' ? await canvasToDataUrl(await renderStack(stack, layer.index)) : await readDataUrl(layer.sourceDataUrl),
       encoding: 'data-url',
     });
 
     if (maskFile && layer.layerMask) {
       files.push({
         relativePath: maskFile,
-        contents: normalizedMask?.pngDataUrl || layer.layerMask.dataUrl,
+        contents: normalizedMask!.pngDataUrl,
         encoding: 'data-url',
       });
     }
@@ -417,7 +367,7 @@ export async function buildLayerExportBundle(
     if (geminiFile && layer.geminiResultDataUrl) {
       files.push({
         relativePath: geminiFile,
-        contents: layer.geminiResultDataUrl,
+        contents: await readDataUrl(layer.geminiResultDataUrl),
         encoding: 'data-url',
       });
     }
@@ -493,7 +443,7 @@ export async function buildBranchPsdExport(
   activeNodeId: string | null,
   workspaceName = 'workspace',
 ): Promise<BranchPsdExport> {
-  const stack = await buildStack(nodes, activeNodeId, workspaceName);
+  const stack = await buildBranchLayerStack(nodes, activeNodeId, workspaceName);
   const dataBase64 = await writePsdInWorker(stack);
 
   return {

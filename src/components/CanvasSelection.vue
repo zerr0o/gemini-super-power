@@ -6,7 +6,8 @@ import { ASPECT_RATIO_VALUES, findClosestRatio } from '../services/geminiService
 import type { AspectRatio } from '../services/geminiService';
 import { fadeInsets, paintFadePreview } from '../services/autoMask';
 import type { LayerMaskPayload } from '../stores/appStore';
-import { canvasToDataUrl, createAlphaMaskCanvas, createMaskCanvas, loadCachedImage, renderLayerComposite, updateAlphaMaskRegion } from '../services/layerRendering';
+import { putBlob } from '../services/blobStore';
+import { canvasToBlob, createAlphaMaskCanvas, createMaskCanvas, loadCachedImage, renderLayerComposite, updateAlphaMaskRegion } from '../services/layerRendering';
 
 const props = withDefaults(defineProps<{
   imageSrc: string;
@@ -51,7 +52,8 @@ const props = withDefaults(defineProps<{
 });
 
 export interface CropData {
-  base64: string;
+  /** Ref of the cropped picture. */
+  source: string;
   originalWidth: number;
   originalHeight: number;
   x: number;
@@ -1213,12 +1215,12 @@ async function finalizeCrop(action: CropConfirmAction = 'replace-primary') {
   const original = await props.originalSource();
   ctx?.drawImage(original, realX, realY, realW, realH, 0, 0, realW, realH);
 
-  const base64 = await canvasToDataUrl(canvas);
+  const source = await putBlob(await canvasToBlob(canvas));
 
   emit(
     'cropped',
     {
-      base64,
+      source,
       originalWidth: natW,
       originalHeight: natH,
       x: realX,

@@ -1,4 +1,4 @@
-import { $, $$, addImage, drag, equal, generate, host, mockGoogle, near, ok, picture, pixels, saved, snapshot, sourceOf, store, until, useModel, wait } from './helpers.js';
+import { $, $$, addImage, canvasImage, drag, equal, generate, host, mockGoogle, near, ok, picture, pixels, saved, shownImage, snapshot, sourceOf, store, storedBlobs, until, useModel, wait } from './helpers.js';
 
 const zone = { x: 0, y: 0, w: 600, h: 600, originalWidth: 1200, originalHeight: 800 };
 
@@ -67,6 +67,65 @@ export default {
     async before => {
       equal(before.nodes.length, 3, 'images before');
       equal(await snapshot(), before, 'project');
+    },
+  ],
+
+  'a zone is stored alone, and variations share their references': [
+    async () => {
+      await mockGoogle(() => picture(400, 400, '#00f', { detail: true }));
+      addImage('photo');
+      await drag([0.2, 0.2], [0.6, 0.8]);
+      $('[data-tour=canvas] button').dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+      await until(() => store().referenceImages.length === 1, 'the zone');
+      $$('aside button').find(entry => entry.textContent.trim() === '×4').click();
+      await generate('four');
+      await saved();
+      const results = store().nodes.slice(1);
+      equal(results.map(entry => entry.blobBase64), ['', '', '', ''], 'no flattened copies');
+      equal(new Set(results.map(entry => entry.referenceSnapshots[0].dataUrl)).size, 1, 'one reference for all');
+      ok(results.every(entry => entry.finalResultThumbnailBase64?.startsWith('data:image/webp')), 'thumbnails');
+      equal((await storedBlobs()).length, 1 + 1 + 4, 'photo, reference and four results on disk');
+    },
+    async () => {
+      $('[title="Tools & Layers"]').click();
+      await until(() => $$('main img').filter(image => image.offsetParent && image.naturalWidth).length >= 3, 'the inspector images');
+      $('[title="Generation"]').click();
+      near(await pixels(await until(() => canvasImage()?.src.startsWith('blob:') && canvasImage(), 'the preview'), [[0.4, 0.5], [0.9, 0.1]]), [[0, 0, 255, 255], [170, 51, 51, 255]], 4, 'drawn from the branch');
+    },
+  ],
+
+  'space is freed at the next start, and only what was removed on purpose': [
+    async () => {
+      const { putBlob } = await import('/src/services/blobStore.ts');
+      addImage('kept');
+      const kept = store().activeWorkspaceId;
+      await wait(5);
+      store().createWorkspace('Removed');
+      addImage('gone');
+      await saved();
+      const lost = await putBlob(new Blob(['unknown']));
+      store().deleteWorkspace(store().activeWorkspaceId);
+      await saved();
+      equal((await storedBlobs()).length, 3, 'nothing disappears during the session');
+      return { kept, lost };
+    },
+    async ({ kept, lost }) => {
+      await until(async () => (await storedBlobs()).length === 2, 'the removed image to go');
+      ok((await storedBlobs()).includes(lost.slice(6)), 'an unknown image is never deleted');
+      equal([store().activeWorkspaceId, store().nodes[0].prompt], [kept, 'kept'], 'project');
+      await sourceOf(store().nodes[0].blobBase64);
+    },
+  ],
+
+  'older images without a thumbnail get one': [
+    async () => {
+      addImage('old', { finalResultThumbnailBase64: null });
+      await until(() => store().nodes[0], 'the image');
+      await saved();
+    },
+    async () => {
+      await until(() => store().nodes[0].finalResultThumbnailBase64?.startsWith('data:image/webp'), 'the thumbnail');
+      await shownImage();
     },
   ],
 

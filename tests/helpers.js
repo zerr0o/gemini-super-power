@@ -154,9 +154,19 @@ export const useModel = id => fill($('#image-model'), id);
 
 /** The bytes behind an image field, as a data URL. */
 export async function sourceOf(value) {
-  const { readDataUrl = source => source } = await import('/src/services/blobStore.ts');
+  const { readDataUrl } = await import('/src/services/blobStore.ts');
   return readDataUrl(value);
 }
+
+/** Ids of the images on disk. */
+export const storedBlobs = () => new Promise((resolve, reject) => {
+  const open = indexedDB.open('boldbrush-blobs');
+  open.onerror = () => reject(open.error);
+  open.onsuccess = () => {
+    const keys = open.result.transaction('blobs').objectStore('blobs').getAllKeys();
+    keys.onsuccess = () => { open.result.close(); resolve(keys.result); };
+  };
+});
 
 /** Everything that must survive a restart, with images read back from storage. */
 export async function snapshot() {

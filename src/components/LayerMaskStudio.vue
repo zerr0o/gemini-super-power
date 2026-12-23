@@ -127,7 +127,7 @@ async function loadSelectedLayerAssets() {
   loadError.value = '';
 
   try {
-    layerImage.value = await loadCachedImage(layer.sourceDataUrl || layer.finalResultDataUrl);
+    layerImage.value = await loadCachedImage(layer.sourceDataUrl);
     const nodeMask = selectedNode.value?.layerMask ?? layer.layerMask ?? null;
     maskCanvas.value = await createMaskCanvas(nodeMask, layer.width, layer.height);
     isAlphaMaskStale = true;
@@ -458,7 +458,7 @@ onBeforeUnmount(() => {
             {{ index + 1 }}
           </span>
           <div class="relative shrink-0 w-12 h-12 rounded-lg overflow-hidden border border-border bg-black">
-            <ScaledImage :source="layer.sourceDataUrl" :track-key="`${layer.nodeId}:${layer.kind === 'patch' ? 'gemini' : 'blob'}`" class="w-full h-full object-contain" draggable="false" />
+            <ScaledImage :source="layer.sourceDataUrl" class="w-full h-full object-contain" draggable="false" />
             <span
               v-if="store.nodes.find(node => node.id === layer.nodeId)?.layerMask"
               class="absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-primary shadow-[0_0_10px_rgba(250,204,21,0.5)]">

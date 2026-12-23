@@ -8,7 +8,8 @@ import ProjectPicker from './components/ProjectPicker.vue';
 import NodeInspector from './components/NodeInspector.vue';
 import LayerMaskWorkspace from './components/LayerMaskWorkspace.vue';
 import { useAppStore } from './stores/appStore';
-import { buildBranchLayerStack, buildBranchPsdExport, buildLayerExportBundle, saveBranchPsdExport, saveLayerExportBundle } from './services/layerExport';
+import { canvasToDataUrl } from './services/layerRendering';
+import { buildBranchLayerStack, renderStack, buildBranchPsdExport, buildLayerExportBundle, saveBranchPsdExport, saveLayerExportBundle } from './services/layerExport';
 
 type AppTab = 'generation' | 'history' | 'tools' | 'masks' | 'settings';
 
@@ -135,11 +136,7 @@ async function exportActiveNodePng() {
 
    try {
       const stack = await buildBranchLayerStack(store.nodes, store.activeNodeId, store.activeWorkspace?.name || 'workspace');
-      const dataUrl = stack.finalCompositeDataUrl || node.finalResultBase64 || node.blobBase64 || '';
-      if (!dataUrl) {
-         quickExportState.value = 'error';
-         return;
-      }
+      const dataUrl = await canvasToDataUrl(await renderStack(stack));
 
       const savedPath = await window.ipcRenderer?.invoke('desktop:save-file', {
          title: 'Export Current PNG',

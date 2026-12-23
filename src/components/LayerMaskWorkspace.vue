@@ -20,7 +20,7 @@ watchEffect(async onCleanup => {
   }
 
   try {
-    const stack = await buildBranchLayerStack(store.nodes, store.activeNodeId, workspaceName.value, true);
+    const stack = await buildBranchLayerStack(store.nodes, store.activeNodeId, workspaceName.value);
     if (!stale) stackSummary.value = stack;
   } catch {
     if (!stale) stackSummary.value = null;

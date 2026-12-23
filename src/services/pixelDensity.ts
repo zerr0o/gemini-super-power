@@ -1,7 +1,7 @@
 import type { ImageNode } from '../stores/appStore';
 import { buildNodeLineage } from './layerExport';
 import { canvasToDataUrl } from './layerRendering';
-import { getImageDimensionsFromDataUrl, resolveNodeFinalImageSize, resolveNodeGeneratedImageSize } from './imageDimensions';
+import { measureImage, resolveNodeFinalImageSize, resolveNodeGeneratedImageSize } from './imageDimensions';
 
 export interface PixelDensitySummary {
   documentWidth: number;
@@ -125,7 +125,7 @@ export async function buildPixelDensitySummary(
 
   if (documentWidth < 1 || documentHeight < 1 || layers.length === 0) {
     const fallbackNode = lineage[lineage.length - 1];
-    const fallbackSize = await getImageDimensionsFromDataUrl(fallbackNode?.finalResultBase64 || fallbackNode?.blobBase64);
+    const fallbackSize = await measureImage(fallbackNode?.finalResultBase64 || fallbackNode?.blobBase64);
     if (!fallbackSize) return null;
 
     documentWidth = fallbackSize.width;
