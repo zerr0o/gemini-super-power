@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia';
-import { ref, computed } from 'vue';
+import { ref, computed, toRaw } from 'vue';
 import { get, set } from 'idb-keyval';
-import { isBlobRef, storeBlob, resolveBlob, trackExistingRef } from '../services/blobStore';
+import { isBlobRef, storeBlob, resolveBlob, trackExistingRef, collectBlobRefs, releaseUnusedBlobs } from '../services/blobStore';
 
 function createNodeId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -18,6 +18,8 @@ export interface ReferenceImageAsset {
   sourceUri: string | null;
   sourceNodeId: string | null;
   kind: ReferenceImageKind;
+  /** Zone of the source node replaced by the generation. Only set on a primary crop. */
+  crop?: ModificationBox | null;
 }
 
 export interface ModificationBox {
@@ -57,6 +59,12 @@ export interface ImageNode {
   layerMask?: LayerMaskPayload | null;
   finalResultBase64?: string;
   finalResultThumbnailBase64?: string | null;
+}
+
+// Keep original bytes available for display and persistence without serializing them in metadata.
+const imports = new WeakMap<ImageNode, Blob>();
+export function importedBlob(node: ImageNode) {
+  return imports.get(toRaw(node));
 }
 
 export type ImageNodeInput = Omit<ImageNode, 'id'> & { id?: string };
@@ -112,6 +120,7 @@ export const useAppStore = defineStore('app', () => {
       sourceUri: reference.sourceUri ?? null,
       sourceNodeId: reference.sourceNodeId ?? null,
       kind: reference.kind ?? 'upload',
+      crop: cloneModificationBox(reference.crop),
     };
   }
 
@@ -182,6 +191,7 @@ export const useAppStore = defineStore('app', () => {
       sourceUri: reference.sourceUri ?? null,
       sourceNodeId: reference.sourceNodeId ?? null,
       kind: reference.kind,
+      crop: cloneModificationBox(reference.crop),
     };
   }
 
@@ -191,7 +201,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function serializeImageNodeWithBlobs(node: ImageNode): Promise<ImageNode> {
     const nodeId = node.id;
-    const blobBase64 = await storeBlob(`${nodeId}:blob`, node.blobBase64);
+    const blobBase64 = await storeBlob(`${nodeId}:blob`, importedBlob(node) ?? node.blobBase64);
 
     const geminiResultBase64 = node.geminiResultBase64
       ? await storeBlob(`${nodeId}:gemini`, node.geminiResultBase64)
@@ -279,9 +289,11 @@ export const useAppStore = defineStore('app', () => {
     _saveInFlight = true;
     try {
       const rawData = await Promise.all(
-        workspaces.value.map(workspace => serializeWorkspaceWithBlobs(workspace))
+        workspaces.value.map(workspace => unopened.has(workspace.id)
+          ? { ...toRaw(workspace) } : serializeWorkspaceWithBlobs(workspace))
       );
       await set('boldbrush_workspaces', rawData);
+      await releaseUnusedBlobs(collectBlobRefs(rawData));
     } catch (e) {
       console.error("Failed to save workspaces to idb:", e);
     } finally {
@@ -309,67 +321,40 @@ export const useAppStore = defineStore('app', () => {
     await executeSave();
   }
 
-  async function resolveNodeBlobs(node: ImageNode): Promise<ImageNode> {
-    const resolved: ImageNode = { ...node };
-
-    if (isBlobRef(resolved.blobBase64)) {
-      trackExistingRef(`${node.id}:blob`, resolved.blobBase64);
-      resolved.blobBase64 = await resolveBlob(resolved.blobBase64);
-    }
-
-    if (isBlobRef(resolved.geminiResultBase64)) {
-      trackExistingRef(`${node.id}:gemini`, resolved.geminiResultBase64!);
-      resolved.geminiResultBase64 = await resolveBlob(resolved.geminiResultBase64!);
-    }
-
-    if (resolved.finalResultBase64 && isBlobRef(resolved.finalResultBase64)) {
-      trackExistingRef(`${node.id}:final`, resolved.finalResultBase64);
-      resolved.finalResultBase64 = await resolveBlob(resolved.finalResultBase64);
-    }
-
-    if (resolved.layerMask?.dataUrl && isBlobRef(resolved.layerMask.dataUrl)) {
-      trackExistingRef(`${node.id}:mask`, resolved.layerMask.dataUrl);
-      resolved.layerMask = {
-        ...resolved.layerMask,
-        dataUrl: await resolveBlob(resolved.layerMask.dataUrl),
-      };
-    }
-
-    if (resolved.referenceSnapshots?.length) {
-      resolved.referenceSnapshots = await Promise.all(
-        resolved.referenceSnapshots.map(async (ref, i) => {
-          if (isBlobRef(ref.dataUrl)) {
-            trackExistingRef(`${node.id}:ref:${i}`, ref.dataUrl);
-            return { ...ref, dataUrl: await resolveBlob(ref.dataUrl) };
-          }
-          return ref;
-        })
-      );
-    }
-
-    return resolved;
+  async function loadField(key: string, value: string) {
+    if (!isBlobRef(value)) return value;
+    const source = await resolveBlob(value);
+    trackExistingRef(key, value, source);
+    return source;
   }
 
-  async function resolveWorkspaceBlobs(workspace: Workspace): Promise<Workspace> {
-    const resolvedNodes = await Promise.all(
-      workspace.nodes.map(node => resolveNodeBlobs(node))
-    );
-
-    const resolvedRefs = await Promise.all(
-      workspace.referenceImages.map(async (ref, i) => {
-        if (isBlobRef(ref.dataUrl)) {
-          trackExistingRef(`ws:${workspace.id}:ref:${i}`, ref.dataUrl);
-          return { ...ref, dataUrl: await resolveBlob(ref.dataUrl) };
-        }
-        return ref;
-      })
-    );
-
+  async function resolveNodeBlobs(node: ImageNode): Promise<ImageNode> {
+    const id = node.id;
+    const mask = node.layerMask;
     return {
-      ...workspace,
-      nodes: resolvedNodes,
-      referenceImages: resolvedRefs,
+      ...node,
+      blobBase64: await loadField(`${id}:blob`, node.blobBase64),
+      geminiResultBase64: node.geminiResultBase64 && await loadField(`${id}:gemini`, node.geminiResultBase64),
+      finalResultBase64: node.finalResultBase64 && await loadField(`${id}:final`, node.finalResultBase64),
+      layerMask: mask && { ...mask, dataUrl: await loadField(`${id}:mask`, mask.dataUrl) },
+      referenceSnapshots: await Promise.all((node.referenceSnapshots ?? []).map(async (ref, i) => ({
+        ...ref, dataUrl: await loadField(`${id}:ref:${i}`, ref.dataUrl),
+      }))),
     };
+  }
+
+  // Unopened workspaces retain their original serialized representation, even during saves.
+  const unopened = new Set<string>();
+  let selection = 0;
+
+  async function openWorkspace(ws: Workspace) {
+    const nodes = await Promise.all(ws.nodes.map(resolveNodeBlobs));
+    const referenceImages = await Promise.all((ws.referenceImages ?? []).map(async (ref, i) => {
+      if (!isBlobRef(ref.dataUrl)) return ref;
+      return { ...ref, dataUrl: await loadField(`ws:${ws.id}:ref:${i}`, ref.dataUrl) };
+    }));
+    if (!unopened.delete(ws.id)) return;
+    Object.assign(ws, normalizeWorkspace({ ...ws, nodes, referenceImages }));
   }
 
   // Hydration & Migration Logic
@@ -379,12 +364,10 @@ export const useAppStore = defineStore('app', () => {
       let savedWorkspaces = await get<Workspace[]>('boldbrush_workspaces');
 
       if (savedWorkspaces && savedWorkspaces.length > 0) {
-        // Resolve any blob refs to data URLs for runtime use
-        const resolved = await Promise.all(
-          savedWorkspaces.map(ws => resolveWorkspaceBlobs(ws))
-        );
-        workspaces.value = resolved.map(workspace => normalizeWorkspace(workspace));
-        activeWorkspaceId.value = workspaces.value[0].id;
+        workspaces.value = savedWorkspaces;
+        for (const ws of savedWorkspaces) unopened.add(ws.id);
+        const lastId = localStorage.getItem('boldbrush_active_workspace');
+        await setActiveWorkspace(savedWorkspaces.find(ws => ws.id === lastId)?.id ?? savedWorkspaces[0].id);
       } else {
         // 2. Migration Layer: Check if legacy flat array exists
         const legacyNodes = await get<ImageNode[]>('boldbrush_history');
@@ -426,22 +409,32 @@ export const useAppStore = defineStore('app', () => {
       referenceImages: []
     };
     workspaces.value.unshift(ws); // put new at top
-    activeWorkspaceId.value = ws.id;
+    void setActiveWorkspace(ws.id);
     saveToIdb();
   }
 
-  function setActiveWorkspace(id: string) {
-    if (workspaces.value.some(w => w.id === id)) {
+  async function setActiveWorkspace(id: string) {
+    const ws = workspaces.value.find(w => w.id === id);
+    if (!ws) return;
+    const request = ++selection;
+    try {
+      if (unopened.has(id)) await openWorkspace(ws);
+      if (request !== selection || !workspaces.value.includes(ws)) return;
       activeWorkspaceId.value = id;
+      localStorage.setItem('boldbrush_active_workspace', id);
+    } catch (error) {
+      console.error('Unable to open workspace:', error);
     }
   }
 
   function deleteWorkspace(id: string) {
+    unopened.delete(id);
     workspaces.value = workspaces.value.filter(w => w.id !== id);
     if (workspaces.value.length === 0) {
       createWorkspace('Session 002');
     } else if (activeWorkspaceId.value === id) {
-      activeWorkspaceId.value = workspaces.value[0].id;
+      activeWorkspaceId.value = null;
+      void setActiveWorkspace(workspaces.value[0].id);
     }
     saveToIdb();
   }
@@ -455,7 +448,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   // Node Actions
-  function addNode(node: ImageNodeInput, targetWorkspaceId?: string): string | null {
+  function addNode(node: ImageNodeInput, targetWorkspaceId?: string, original?: Blob): string | null {
     let ws = activeWorkspace.value;
     if (targetWorkspaceId) {
        ws = workspaces.value.find(w => w.id === targetWorkspaceId) || null;
@@ -464,6 +457,7 @@ export const useAppStore = defineStore('app', () => {
 
     // Assign a collision-safe id unless the caller supplied one (batch-safe).
     const stored = normalizeImageNode({ ...node, id: node.id || createNodeId() });
+    if (original) imports.set(stored, original);
     ws.nodes.push(stored);
     ws.activeNodeId = stored.id;
     saveToIdb();

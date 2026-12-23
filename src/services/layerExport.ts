@@ -295,7 +295,7 @@ async function writePsdInWorker(stack: BranchLayerStack): Promise<string> {
   }
 }
 
-async function buildStack(nodes: ImageNode[], activeNodeId: string | null, workspaceName: string): Promise<BranchLayerStack> {
+async function buildStack(nodes: ImageNode[], activeNodeId: string | null, workspaceName: string, preview = false): Promise<BranchLayerStack> {
   const lineage = buildNodeLineage(nodes, activeNodeId);
   if (lineage.length === 0) {
     throw new Error('Select a node before exporting its layer stack.');
@@ -303,9 +303,9 @@ async function buildStack(nodes: ImageNode[], activeNodeId: string | null, works
 
   const rootNode = lineage[0];
   const activeNode = lineage[lineage.length - 1];
-  const rootRaster = await rasterizeDataUrl(resolveFinalResult(rootNode));
-  const documentWidth = rootRaster.width;
-  const documentHeight = rootRaster.height;
+  const root = rootNode.finalImageSize ?? await loadCachedImage(resolveFinalResult(rootNode));
+  const documentWidth = root.width;
+  const documentHeight = root.height;
 
   const layers = lineage.map((node, index) => {
     const bounds = normalizeLayerBounds(node, documentWidth, documentHeight);
@@ -334,14 +334,10 @@ async function buildStack(nodes: ImageNode[], activeNodeId: string | null, works
     } satisfies BranchLayer;
   });
 
-  const maskedCompositeCanvas = await renderLayerComposite(
-    layers,
-    documentWidth,
-    documentHeight,
-    {
-      layerKey: layer => layer.nodeId,
-    },
-  );
+  // Interactive views render their own previews. Never encode the full document for metadata.
+  const finalCompositeDataUrl = preview
+    ? resolveFinalResult(activeNode)
+    : await canvasToDataUrl(await renderLayerComposite(layers, documentWidth, documentHeight));
 
   return {
     workspaceName,
@@ -349,7 +345,7 @@ async function buildStack(nodes: ImageNode[], activeNodeId: string | null, works
     rootNodeId: rootNode.id,
     documentWidth,
     documentHeight,
-    finalCompositeDataUrl: await canvasToDataUrl(maskedCompositeCanvas),
+    finalCompositeDataUrl,
     rootCompositeDataUrl: resolveFinalResult(rootNode),
     layers,
   };
@@ -359,8 +355,9 @@ export async function buildBranchLayerStack(
   nodes: ImageNode[],
   activeNodeId: string | null,
   workspaceName = 'workspace',
+  preview = false,
 ): Promise<BranchLayerStack> {
-  return buildStack(nodes, activeNodeId, workspaceName);
+  return buildStack(nodes, activeNodeId, workspaceName, preview);
 }
 
 export async function buildLayerExportBundle(

@@ -11,16 +11,19 @@ const activeImageNode = computed(() => store.nodes.find(node => node.id === stor
 const workspaceName = computed(() => store.activeWorkspace?.name || 'workspace');
 const stackSummary = ref<Awaited<ReturnType<typeof buildBranchLayerStack>> | null>(null);
 
-watchEffect(async () => {
+watchEffect(async onCleanup => {
+  let stale = false;
+  onCleanup(() => { stale = true; });
   if (!store.activeNodeId) {
     stackSummary.value = null;
     return;
   }
 
   try {
-    stackSummary.value = await buildBranchLayerStack(store.nodes, store.activeNodeId, workspaceName.value);
+    const stack = await buildBranchLayerStack(store.nodes, store.activeNodeId, workspaceName.value, true);
+    if (!stale) stackSummary.value = stack;
   } catch {
-    stackSummary.value = null;
+    if (!stale) stackSummary.value = null;
   }
 });
 </script>

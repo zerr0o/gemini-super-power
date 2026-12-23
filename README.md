@@ -6,7 +6,8 @@ https://github.com/user-attachments/assets/c03f60c4-fd63-442b-acd6-5c0499243b7d
 
 ## Highlights
 
-- Gemini image generation with Flash and Pro image-preview models
+- Gemini image generation, with the model list loaded from the Google API and output up to 8K
+- Optional background generation for long 4K and 8K requests with Nano Banana 3
 - Branch-based node history with parent/child navigation
 - Before/after lineage preview with `A`, `Up`, `Down`, and `Space`
 - Layer-based export package and PSD export

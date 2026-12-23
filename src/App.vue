@@ -422,13 +422,13 @@ onMounted(() => {
             </div>
          </main>
 
-         <main v-show="activeTab === 'tools'" class="flex-1 relative bg-[#111] overflow-hidden flex flex-col">
+         <main v-if="activeTab === 'tools'" class="flex-1 relative bg-[#111] overflow-hidden flex flex-col">
             <div class="flex-1 flex overflow-hidden p-8">
-               <NodeInspector />
+               <NodeInspector :preview="generationViewRef?.canvasSrc" :stack-summary="generationViewRef?.branchLayerStack" />
             </div>
          </main>
 
-         <main v-show="activeTab === 'masks'" class="flex-1 relative bg-[#111] overflow-hidden flex flex-col">
+         <main v-if="activeTab === 'masks'" class="flex-1 relative bg-[#111] overflow-hidden flex flex-col">
             <div class="flex-1 flex overflow-hidden p-8">
                <LayerMaskWorkspace />
             </div>

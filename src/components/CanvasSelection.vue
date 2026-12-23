@@ -2,13 +2,15 @@
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
 import { Check, Plus, Star, X as XIcon } from 'lucide-vue-next';
 
-import { ASPECT_RATIO_VALUES } from '../services/geminiService';
+import { ASPECT_RATIO_VALUES, findClosestRatio } from '../services/geminiService';
 import type { AspectRatio } from '../services/geminiService';
 import type { LayerMaskPayload } from '../stores/appStore';
 import { canvasToDataUrl, createAlphaMaskCanvas, createMaskCanvas, loadCachedImage, renderLayerComposite, updateAlphaMaskRegion } from '../services/layerRendering';
 
 const props = withDefaults(defineProps<{
   imageSrc: string;
+  detail: ImageBitmap | null;
+  originalSource: () => Promise<CanvasImageSource>;
   targetRatio: 'auto' | AspectRatio;
   availableRatios: readonly AspectRatio[];
   previewSrc?: string | null;
@@ -96,6 +98,13 @@ const ZOOM_STEP = 0.1;
 
 const containerRef = ref<HTMLDivElement | null>(null);
 const imageRef = ref<HTMLImageElement | null>(null);
+const detailCanvas = ref<HTMLCanvasElement | null>(null);
+watch([detailCanvas, () => props.detail], ([canvas, bitmap]) => {
+  if (!canvas || !bitmap?.width) return;
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  canvas.getContext('bitmaprenderer')?.transferFromImageBitmap(bitmap);
+}, { flush: 'post' });
 const liveCompositeCanvasRef = ref<HTMLCanvasElement | null>(null);
 
 const mode = ref<'idle' | 'draw' | 'drag' | 'resize-nw' | 'resize-ne' | 'resize-se' | 'resize-sw' | 'pan'>('idle');
@@ -132,7 +141,9 @@ let lastMaskPoint: { x: number; y: number } | null = null;
 let isAlphaMaskDirty = true;
 let alphaMaskDirtyRect: { x: number; y: number; w: number; h: number } | null = null;
 let maskPersistToken = 0;
-const maskUndoStack: HTMLCanvasElement[] = [];
+const TILE_SIZE = 128;
+type StrokeTiles = Map<number, ImageData>;
+const maskUndoStack: (StrokeTiles | HTMLCanvasElement)[] = [];
 
 function expandDirtyRect(cx: number, cy: number, radius: number) {
   const rect = {
@@ -155,21 +166,6 @@ function expandDirtyRect(cx: number, cy: number, radius: number) {
 function parseRatio(r: string) {
   if (r === 'auto') return 0;
   return ASPECT_RATIO_VALUES[r as AspectRatio] || 1;
-}
-
-function findClosestRatio(w: number, h: number): AspectRatio {
-  const currentR = w / h;
-  const supportedRatios: readonly AspectRatio[] = props.availableRatios.length > 0 ? props.availableRatios : ['1:1'];
-  let closest = supportedRatios[0];
-  let minDiff = Infinity;
-  for (const name of supportedRatios) {
-    const diff = Math.abs(ASPECT_RATIO_VALUES[name] - currentR);
-    if (diff < minDiff) {
-      minDiff = diff;
-      closest = name;
-    }
-  }
-  return closest;
 }
 
 function getImageRenderBox(
@@ -296,22 +292,26 @@ function emitViewState() {
   });
 }
 
-function cloneCanvas(source: HTMLCanvasElement) {
-  const clone = document.createElement('canvas');
-  clone.width = source.width;
-  clone.height = source.height;
-  const ctx = clone.getContext('2d');
-  if (ctx) {
-    ctx.drawImage(source, 0, 0);
-  }
-  return clone;
+function pushMaskUndoSnapshot(snapshot: StrokeTiles | HTMLCanvasElement = new Map()) {
+  maskUndoStack.push(snapshot);
+  if (maskUndoStack.length > 24) maskUndoStack.shift();
 }
 
-function pushMaskUndoSnapshot() {
-  if (!maskCanvas.value) return;
-  maskUndoStack.push(cloneCanvas(maskCanvas.value));
-  if (maskUndoStack.length > 24) {
-    maskUndoStack.shift();
+// Capture each touched tile once, before the first stamp that overlaps it.
+function saveBrushTiles(ctx: CanvasRenderingContext2D, x: number, y: number) {
+  const tiles = maskUndoStack[maskUndoStack.length - 1];
+  if (!(tiles instanceof Map)) return;
+  const { width, height } = ctx.canvas;
+  const r = props.maskBrushRadius + 1;
+  const left = Math.max(0, Math.floor((x - r) / TILE_SIZE) * TILE_SIZE);
+  const top = Math.max(0, Math.floor((y - r) / TILE_SIZE) * TILE_SIZE);
+  for (let ty = top; ty < Math.min(y + r, height); ty += TILE_SIZE) {
+    for (let tx = left; tx < Math.min(x + r, width); tx += TILE_SIZE) {
+      const key = ty * width + tx;
+      if (!tiles.has(key)) {
+        tiles.set(key, ctx.getImageData(tx, ty, Math.min(TILE_SIZE, width - tx), Math.min(TILE_SIZE, height - ty)));
+      }
+    }
   }
 }
 
@@ -387,8 +387,8 @@ function updateLayoutMetrics() {
 
   if (imageRef.value) {
     naturalSize.value = {
-      width: imageRef.value.naturalWidth,
-      height: imageRef.value.naturalHeight,
+      width: props.liveDocumentWidth || imageRef.value.naturalWidth,
+      height: props.liveDocumentHeight || imageRef.value.naturalHeight,
     };
   }
 
@@ -396,7 +396,7 @@ function updateLayoutMetrics() {
 }
 
 async function loadMaskEditorState() {
-  const layer = selectedMaskLayer.value;
+  const layer = props.maskEditEnabled ? selectedMaskLayer.value : null;
   if (!layer) {
     maskCanvas.value = null;
     alphaMaskCanvas.value = null;
@@ -423,7 +423,9 @@ async function loadMaskEditorState() {
     return;
   }
 
-  maskCanvas.value = await createMaskCanvas(layer.layerMask ?? null, layer.width, layer.height);
+  const mask = await createMaskCanvas(layer.layerMask ?? null, layer.width, layer.height);
+  if (!props.maskEditEnabled || layer !== selectedMaskLayer.value) return;
+  maskCanvas.value = mask;
   isAlphaMaskDirty = true;
   alphaMaskDirtyRect = null;
   currentMaskNodeId.value = layer.nodeId;
@@ -778,8 +780,8 @@ function emitSelectionPx() {
     return;
   }
 
-  const scaleX = imageRef.value.naturalWidth / box.w;
-  const scaleY = imageRef.value.naturalHeight / box.h;
+  const scaleX = naturalSize.value.width / box.w;
+  const scaleY = naturalSize.value.height / box.h;
   emit('update:selectionPx', Math.round(boxMetrics.value.w * scaleX), Math.round(boxMetrics.value.h * scaleY));
 }
 
@@ -790,6 +792,7 @@ function stampMaskBrush(x: number, y: number) {
   const ctx = editableMask.getContext('2d', { willReadFrequently: true });
   if (!ctx) return;
 
+  saveBrushTiles(ctx, x, y);
   const hardness = Math.min(0.99, Math.max(0, props.maskBrushHardness));
   const innerRadius = props.maskBrushRadius * hardness;
   const gradient = ctx.createRadialGradient(x, y, innerRadius, x, y, props.maskBrushRadius);
@@ -1027,13 +1030,13 @@ async function handleMouseUp() {
 
   if (mode.value === 'draw' && boxMetrics.value.w > 20) {
     if (props.targetRatio === 'auto') {
-      const closest = findClosestRatio(boxMetrics.value.w, boxMetrics.value.h);
+      const closest = findClosestRatio(boxMetrics.value.w, boxMetrics.value.h, props.availableRatios);
       emit('update:ratio', closest);
       snapBoxToRatio(ASPECT_RATIO_VALUES[closest]);
     }
   } else if (mode.value.startsWith('resize-')) {
     if (props.targetRatio === 'auto') {
-      const closest = findClosestRatio(boxMetrics.value.w, boxMetrics.value.h);
+      const closest = findClosestRatio(boxMetrics.value.w, boxMetrics.value.h, props.availableRatios);
       emit('update:ratio', closest);
       snapBoxToRatio(ASPECT_RATIO_VALUES[closest]);
     }
@@ -1050,7 +1053,7 @@ function updateDrawBox() {
 
   let targetR: number;
   if (props.targetRatio === 'auto') {
-    const closest = findClosestRatio(w, h);
+    const closest = findClosestRatio(w, h, props.availableRatios);
     targetR = ASPECT_RATIO_VALUES[closest];
     emit('update:ratio', closest);
   } else {
@@ -1098,7 +1101,7 @@ function handleResize(e: MouseEvent, renderBoxValue: { w: number; h: number }) {
 
   let r: number;
   if (props.targetRatio === 'auto') {
-    const closest = findClosestRatio(absW, absH);
+    const closest = findClosestRatio(absW, absH, props.availableRatios);
     r = ASPECT_RATIO_VALUES[closest];
     emit('update:ratio', closest);
   } else {
@@ -1169,8 +1172,8 @@ async function finalizeCrop(action: CropConfirmAction = 'replace-primary') {
   if (!imageRef.value || !box) return;
   if (boxMetrics.value.w < 20 || boxMetrics.value.h < 20) return;
 
-  const natW = imageRef.value.naturalWidth;
-  const natH = imageRef.value.naturalHeight;
+  const natW = naturalSize.value.width;
+  const natH = naturalSize.value.height;
   const scaleX = natW / box.w;
   const scaleY = natH / box.h;
 
@@ -1184,7 +1187,8 @@ async function finalizeCrop(action: CropConfirmAction = 'replace-primary') {
   canvas.height = realH;
   const ctx = canvas.getContext('2d');
 
-  ctx?.drawImage(imageRef.value, realX, realY, realW, realH, 0, 0, realW, realH);
+  const original = await props.originalSource();
+  ctx?.drawImage(original, realX, realY, realW, realH, 0, 0, realW, realH);
 
   const base64 = await canvasToDataUrl(canvas);
 
@@ -1212,37 +1216,35 @@ function cancelCrop() {
 }
 
 async function undoMaskStroke() {
-  const previousMask = maskUndoStack.pop();
-  const layer = selectedMaskLayer.value;
-  if (!previousMask || !layer) return;
-
-  maskCanvas.value = cloneCanvas(previousMask);
+  const canvas = maskCanvas.value;
+  if (!canvas || !selectedMaskLayer.value || isMaskPainting.value) return;
+  const previous = maskUndoStack.pop();
+  if (!previous) return;
+  if (previous instanceof Map) {
+    const ctx = canvas.getContext('2d')!;
+    for (const [key, tile] of previous) {
+      const x = key % canvas.width;
+      const y = Math.floor(key / canvas.width);
+      ctx.putImageData(tile, x, y);
+      expandDirtyRect(x + TILE_SIZE / 2, y + TILE_SIZE / 2, TILE_SIZE / 2);
+    }
+  } else {
+    maskCanvas.value = previous;
+    alphaMaskDirtyRect = null;
+  }
   isAlphaMaskDirty = true;
-  alphaMaskDirtyRect = null;
-  hasDirtyMask.value = false;
+  hasDirtyMask.value = true;
   emitMaskState();
   scheduleLiveCompositeRender();
-
-  const token = ++maskPersistToken;
-  const serialized = await serializeMaskCanvas(maskCanvas.value);
-  if (token !== maskPersistToken) return;
-
-  currentMaskNodeId.value = layer.nodeId;
-  currentMaskDataUrl.value = serialized?.dataUrl ?? null;
-  emit('mask-updated', {
-    nodeId: layer.nodeId,
-    mask: serialized,
-  });
-  emitMaskState();
+  await persistMask();
 }
 
 function resetMaskStroke() {
   const layer = selectedMaskLayer.value;
   if (!layer) return;
 
-  if (maskCanvas.value) {
-    pushMaskUndoSnapshot();
-  }
+  ++maskPersistToken;
+  if (maskCanvas.value) pushMaskUndoSnapshot(maskCanvas.value);
 
   maskCanvas.value = document.createElement('canvas');
   maskCanvas.value.width = layer.width;
@@ -1273,9 +1275,9 @@ function selectAll() {
 
   boxMetrics.value = { x: 0, y: 0, w: box.w, h: box.h };
   mode.value = 'idle';
-  const closest = findClosestRatio(imageRef.value.naturalWidth, imageRef.value.naturalHeight);
+  const closest = findClosestRatio(naturalSize.value.width, naturalSize.value.height, props.availableRatios);
   emit('update:ratio', closest);
-  emit('update:selectionPx', imageRef.value.naturalWidth, imageRef.value.naturalHeight);
+  emit('update:selectionPx', naturalSize.value.width, naturalSize.value.height);
 }
 
 function handleImageLoad() {
@@ -1290,16 +1292,12 @@ watch(() => props.targetRatio, (newR) => {
   }
 });
 
-watch(() => props.imageSrc, () => {
-  resetView();
-  cancelCrop();
-  maskPointerPreview.value = null;
-  clearLiveCompositeCaches();
-  scheduleLiveCompositeRender();
-});
+// Resolution swaps must not reset zoom, pan, or an in-progress selection.
+watch(() => [props.liveDocumentWidth, props.liveDocumentHeight], updateLayoutMetrics);
 
 watch(
   () => [
+    props.maskEditEnabled,
     props.maskTargetNodeId,
     selectedMaskLayer.value?.layerMask?.updatedAt ?? 0,
     props.liveLayers?.length ?? 0,
@@ -1433,6 +1431,8 @@ defineExpose({
           ref="liveCompositeCanvasRef"
           class="absolute inset-0 w-full h-full pointer-events-none shadow-2xl rounded">
         </canvas>
+        <canvas v-else-if="detail" ref="detailCanvas"
+          class="w-full h-full pointer-events-none shadow-2xl rounded" />
         <img
           v-else
           :src="imageSrc"

@@ -9,7 +9,7 @@ export interface RenderableLayer {
   layerMask?: LayerMaskPayload | null;
 }
 
-const IMAGE_CACHE_MAX = 60;
+const IMAGE_CACHE_MAX = 8;
 const imageCache = new Map<string, Promise<HTMLImageElement>>();
 
 export function loadCachedImage(dataUrl: string): Promise<HTMLImageElement> {
@@ -183,15 +183,13 @@ export async function drawRenderableLayer(
   const scaleX = targetWidth / options.documentWidth;
   const scaleY = targetHeight / options.documentHeight;
 
-  const maskedLayer = await createMaskedLayerCanvas(
-    layer.sourceDataUrl,
-    layer.width,
-    layer.height,
-    options.maskOverride ?? layer.layerMask ?? null,
-  );
+  const mask = options.maskOverride ?? layer.layerMask;
+  const source = mask
+    ? await createMaskedLayerCanvas(layer.sourceDataUrl, layer.width, layer.height, mask)
+    : await loadCachedImage(layer.sourceDataUrl);
 
   ctx.drawImage(
-    maskedLayer,
+    source,
     Math.round(layer.left * scaleX),
     Math.round(layer.top * scaleY),
     Math.round(layer.width * scaleX),

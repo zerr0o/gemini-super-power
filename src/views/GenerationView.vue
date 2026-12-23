@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, nextTick, computed, watch, onMounted, onBeforeUnmount } from 'vue';
-import { Brush, ChevronDown, ChevronUp, Eye, EyeOff, Type, Search, Loader2, Info, RotateCcw, Undo2, X, Upload, Image as ImageIcon, Star } from 'lucide-vue-next';
+import { Brush, ChevronDown, ChevronUp, Eye, EyeOff, Type, Search, Loader2, Info, RotateCcw, Undo2, X, Upload, Image as ImageIcon, Star, TriangleAlert } from 'lucide-vue-next';
 import CanvasSelection, {
   type CropConfirmAction,
   type CropData,
@@ -8,11 +8,12 @@ import CanvasSelection, {
   type MaskEditorState,
 } from '../components/CanvasSelection.vue';
 import { useAppStore } from '../stores/appStore';
-import type { ImageDimensions, ImageNode, LayerMaskPayload, ReferenceImageAsset } from '../stores/appStore';
-import { generateImage, ASPECT_RATIO_VALUES, getSupportedAspectRatios, getSupportedResolutions } from '../services/geminiService';
-import type { GenerationParams, AspectRatio, Resolution, GenerationModel, ThinkingLevel } from '../services/geminiService';
+import type { ImageDimensions, ImageNode, LayerMaskPayload, ModificationBox, ReferenceImageAsset } from '../stores/appStore';
+import { DEFAULT_MODELS, isHighResolution, listImageModels, getThinkingLevels, supportsSearch, findClosestRatio, generateImage, planReferences, compressReference, ASPECT_RATIO_VALUES, getSupportedAspectRatios, getSupportedResolutions } from '../services/geminiService';
+import type { GenerationParams, ReferencePlan, AspectRatio, Resolution, GenerationModel, ThinkingLevel } from '../services/geminiService';
 import { getImageDimensionsFromDataUrl, resolveNodeFinalImageSize } from '../services/imageDimensions';
 import { buildBranchLayerStack, buildNodeLineage, type BranchLayerStack } from '../services/layerExport';
+import { useLayerPreviews, fullSizeSource } from '../services/layerPreviews';
 import { canvasToDataUrl, loadCachedImage, renderLayerComposite } from '../services/layerRendering';
 import { buildPixelDensitySummary } from '../services/pixelDensity';
 
@@ -27,11 +28,44 @@ const props = withDefaults(defineProps<{
 const store = useAppStore();
 
 const prompt = ref('');
-const model = ref<GenerationModel>('gemini-3.1-flash-image-preview');
+const models = ref(DEFAULT_MODELS);
+const model = ref<GenerationModel>(DEFAULT_MODELS[0].id);
+const thinkingLevels = computed(() => getThinkingLevels(model.value));
+const loadingModels = ref(false);
+const modelWarning = ref('');
+const refreshModels = ref(0);
+
+watch([() => store.apiKey.trim(), refreshModels], ([key], previous, onCleanup) => {
+  modelWarning.value = '';
+  if (key !== previous[0]) models.value = DEFAULT_MODELS;
+  loadingModels.value = !!key;
+  if (!key) {
+    model.value = DEFAULT_MODELS[0].id;
+    return;
+  }
+  let cancelled = false;
+  const timer = setTimeout(async () => {
+    try {
+      const available = await listImageModels(key);
+      if (cancelled) return;
+      if (available.length) models.value = available;
+      else modelWarning.value = 'No image models found. Keeping the current list.';
+    } catch {
+      if (!cancelled) modelWarning.value = 'Could not refresh models. Check your API key and connection.';
+    } finally {
+      if (!cancelled) {
+        loadingModels.value = false;
+        if (!models.value.some(m => m.id === model.value)) model.value = models.value[0].id;
+      }
+    }
+  }, 500);
+  onCleanup(() => { cancelled = true; clearTimeout(timer); });
+}, { immediate: true });
 const isAutoRatio = ref(true);
 const aspectRatio = ref<AspectRatio>('16:9');
 const resolution = ref<Resolution>('2K');
 const isAutoResolution = ref(true);
+const backgroundGeneration = ref(false);
 const isGenerating = ref(false);
 const errorMsg = ref('');
 const variationCount = ref(1);
@@ -44,12 +78,11 @@ const ALL_RESOLUTION_STEPS: { label: string; value: Resolution; px: number; flas
   { label: '1K', value: '1K', px: 1024 },
   { label: '2K', value: '2K', px: 2048 },
   { label: '4K', value: '4K', px: 4096 },
+  { label: '8K', value: '8K', px: 8192 },
 ];
 
 const branchLayerStack = ref<BranchLayerStack | null>(null);
-const isLayerStackLoading = ref(false);
-const lineagePreviewImages = ref<Record<string, string>>({});
-const lineagePreviewThumbnails = ref<Record<string, string>>({});
+const previews = useLayerPreviews(() => store.activeNodeId);
 const activeSidebarTab = ref<'prompt' | 'mask'>('prompt');
 const isMaskEditorEnabled = ref(false);
 const selectedMaskLayerNodeId = ref<string | null>(null);
@@ -72,20 +105,26 @@ const activeLineageNodes = computed(() => buildNodeLineage(store.nodes, store.ac
 const activeLineageMaskVersion = computed(() =>
   activeLineageNodes.value.map(node => `${node.id}:${node.layerMask?.updatedAt ?? 0}`).join('|')
 );
-const displayedCanvasImageSrc = computed(() => {
-  const stack = branchLayerStack.value;
-  if (stack && stack.activeNodeId === store.activeNodeId) {
-    return stack.finalCompositeDataUrl;
-  }
-  return activeImageNode.value?.blobBase64 || '';
+const canvasSrc = computed(() => {
+  const node = activeImageNode.value;
+  if (!node) return '';
+  return previews.cache.get(node.id)?.url || getNodePreviewImage(node);
 });
+async function currentStack() {
+  return buildBranchLayerStack(store.nodes, store.activeNodeId, workspaceName.value, true);
+}
+async function cropSource() {
+  const stack = await currentStack();
+  if (stack.layers.length === 1 && !stack.layers[0].layerMask) return loadCachedImage(stack.rootCompositeDataUrl);
+  return renderLayerComposite(stack.layers, stack.documentWidth, stack.documentHeight);
+}
 const primaryReference = computed(() => store.referenceImages[0] || null);
 const secondaryReferences = computed(() => store.referenceImages.slice(1));
 const hasExplicitPrimaryReference = computed(() => !!primaryReference.value);
 const canAddSecondaryReference = computed(() => store.referenceImages.length < 14);
 const implicitPrimaryReference = computed<ReferenceImageAsset | null>(() => {
   const activeNode = activeImageNode.value;
-  const implicitImageSrc = displayedCanvasImageSrc.value;
+  const implicitImageSrc = activeNode?.blobBase64;
   if (!activeNode || !implicitImageSrc) return null;
 
   return createReferenceAsset(implicitImageSrc, 'implicit-node', {
@@ -172,9 +211,7 @@ const previewLineageImageSrc = computed(() => {
   const previewNode = previewLineageNode.value;
   if (!previewNode) return null;
 
-  return lineagePreviewImages.value[previewNode.id]
-    || previewNode.finalResultBase64
-    || previewNode.blobBase64;
+  return previews.cache.get(previewNode.id)?.url || getNodePreviewImage(previewNode);
 });
 const previewLineageLabel = computed(() => {
   const previewNode = previewLineageNode.value;
@@ -276,7 +313,14 @@ const selectionNaturalH = ref(0);
 const isHoldingParentPreviewKey = ref(false);
 const isShowingParentPreview = ref(false);
 const suppressParentPreviewUntilKeyup = ref(false);
-const activeCropData = ref<CropData | null>(null);
+// Read from the reference itself: a reload, a restart or a visit to Layer Mask must not separate them.
+const activeCropData = computed(() => {
+  const reference = primaryReference.value;
+  if (reference?.kind !== 'crop' || !reference.crop) return null;
+  // All versions of a photo share its coordinates, so the zone stays valid across the branch.
+  const root = buildNodeLineage(store.nodes, reference.sourceNodeId)[0];
+  return root && root.id === activeLineageNodes.value[0]?.id ? reference.crop : null;
+});
 const canvasView = ref({ zoom: 1, zoomPercent: 100, canPan: false });
 
 const canvasRef = ref<any>(null);
@@ -305,15 +349,19 @@ const workAreaSize = computed(() => {
     };
   }
 
-  if (activeImageFinalSize.value) {
-    return {
-      width: activeImageFinalSize.value.width,
-      height: activeImageFinalSize.value.height,
-    };
+  // A full-frame result is displayed over the whole document, whatever size the active node was generated at.
+  const stack = branchLayerStack.value;
+  if (stack && stack.activeNodeId === store.activeNodeId) {
+    return { width: stack.documentWidth, height: stack.documentHeight };
   }
 
-  return null;
+  return activeImageFinalSize.value;
 });
+
+// Auto Snap used to run only while drawing a zone, so a full-image generation kept the last ratio or 16:9.
+watch([workAreaSize, isAutoRatio, supportedAspectRatios], ([area, auto, ratios]) => {
+  if (auto && area) aspectRatio.value = findClosestRatio(area.width, area.height, ratios);
+}, { immediate: true });
 
 function handleSelectionPx(w: number, h: number) {
   selectionNaturalW.value = w;
@@ -415,21 +463,20 @@ function resetSelectedMask() {
   canvasRef.value?.resetMaskStroke?.();
 }
 
-defineExpose({ setSidebarTab })
+defineExpose({ setSidebarTab, canvasSrc, branchLayerStack })
 
 function getNodePreviewImage(
   node: { id: string; finalResultThumbnailBase64?: string | null; finalResultBase64?: string | null; blobBase64: string },
 ) {
-  return lineagePreviewThumbnails.value[node.id]
-    || lineagePreviewImages.value[node.id]
-    || chainFallbackThumbs.value[node.id]
-    || node.finalResultThumbnailBase64
+  return node.finalResultThumbnailBase64
+    || previews.cache.get(node.id)?.url
     || node.finalResultBase64
     || node.blobBase64;
 }
 
+const nodesById = computed(() => new Map(store.nodes.map(node => [node.id, node])));
 function tilePreview(tileId: string) {
-  const node = store.nodes.find(candidate => candidate.id === tileId);
+  const node = nodesById.value.get(tileId);
   return node ? getNodePreviewImage(node) : '';
 }
 
@@ -440,7 +487,6 @@ function clampIndex(value: number, min: number, max: number) {
 function removePrimaryReference() {
   if (!primaryReference.value) return;
   store.removeReferenceImage(0);
-  activeCropData.value = null;
   selectionNaturalW.value = 0;
   selectionNaturalH.value = 0;
 }
@@ -492,46 +538,16 @@ function hideLineagePreview() {
 }
 
 const treePanelRef = ref<HTMLDivElement | null>(null);
-const chainFallbackThumbs = ref<Record<string, string>>({});
-let chainThumbsToken = 0;
-
-// Variant branches are not part of the active branch stack, so their preview
-// composites never get preloaded. Build lightweight thumbs for whatever path
-// is being previewed so every tile always has a real image.
-async function ensureChainFallbackThumbs(nodes: ImageNode[]) {
-  const token = ++chainThumbsToken;
-  const entries = await Promise.all(
-    nodes.map(async node => {
-      if (lineagePreviewThumbnails.value[node.id] || chainFallbackThumbs.value[node.id]) return null;
-      const source = node.finalResultBase64 || node.blobBase64;
-      if (!source) return null;
-      try {
-        return [node.id, await createThumbnailDataUrl(source)] as [string, string];
-      } catch {
-        return null;
-      }
-    }),
-  );
-  if (token !== chainThumbsToken) return;
-
-  const next = { ...chainFallbackThumbs.value };
-  for (const entry of entries) {
-    if (entry) next[entry[0]] = entry[1];
-  }
-  chainFallbackThumbs.value = next;
-}
-
 function centerPreviewedStep() {
   const panel = treePanelRef.value;
   const node = previewLineageNode.value;
   if (!panel || !node) return;
   panel
     .querySelector<HTMLElement>(`[data-step-id="${node.id}"]`)
-    ?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+    ?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
 }
 
 watch(previewedNodeId, () => {
-  void ensureChainFallbackThumbs(previewPathNodes.value);
   void nextTick(() => centerPreviewedStep());
 });
 
@@ -568,7 +584,7 @@ function getFileSourceUri(file: File | null | undefined): string | null {
   return encodeURI(`file:///${normalizedPath}`);
 }
 
-function buildModificationBox(crop: CropData | null) {
+function buildModificationBox(crop: ModificationBox | null) {
   if (!crop) return null;
 
   return {
@@ -581,22 +597,23 @@ function buildModificationBox(crop: CropData | null) {
   };
 }
 
-async function createThumbnailDataUrl(sourceDataUrl: string, maxSide = THUMBNAIL_MAX_SIDE): Promise<string> {
-  const img = await loadCachedImage(sourceDataUrl);
-  const longestSide = Math.max(img.naturalWidth, img.naturalHeight);
+async function createThumbnailDataUrl(sourceDataUrl: string, image?: HTMLImageElement): Promise<string> {
+  const source = image ?? await loadCachedImage(sourceDataUrl);
+  const maxSide = THUMBNAIL_MAX_SIDE;
+  const longestSide = Math.max(source.naturalWidth, source.naturalHeight);
   if (!Number.isFinite(longestSide) || longestSide <= 0 || longestSide <= maxSide) {
     return sourceDataUrl;
   }
 
   const scale = maxSide / longestSide;
   const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-  canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+  canvas.width = Math.max(1, Math.round(source.naturalWidth * scale));
+  canvas.height = Math.max(1, Math.round(source.naturalHeight * scale));
 
   const ctx = canvas.getContext('2d');
   if (!ctx) return sourceDataUrl;
 
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
   return canvasToDataUrl(canvas);
 }
 
@@ -608,7 +625,16 @@ const displayedResolution = computed<Resolution>(() => {
   return autoResolutionFromPx(longestSide, model.value);
 });
 
+const canGenerateInBackground = computed(() =>
+  model.value === 'gemini-nano-banana-3' && isHighResolution(displayedResolution.value)
+);
+watch(canGenerateInBackground, enabled => {
+  if (!enabled) backgroundGeneration.value = false;
+});
+
 watch(model, (nextModel) => {
+  if (!thinkingLevels.value.includes(thinkingLevel.value)) thinkingLevel.value = 'Minimal';
+  if (!supportsSearch(nextModel)) useSearchGrounding.value = false;
   aspectRatio.value = normalizeAspectRatioForModel(aspectRatio.value, nextModel);
   resolution.value = normalizeResolutionForModel(resolution.value, nextModel);
 });
@@ -634,148 +660,50 @@ watch(
   { immediate: true },
 );
 
-watch(
-  () => [
-    store.activeNodeId,
-    activeLineageNodes.value.map(n => n.id).join(':'),
-    isMaskEditorEnabled.value ? null : activeLineageMaskVersion.value,
-  ],
-  async (_state, _previousState, onCleanup) => {
-    let cancelled = false;
-    onCleanup(() => {
-      cancelled = true;
-    });
+watch(() => store.activeWorkspaceId, previews.clear);
+watch(activeLineageMaskVersion, async (_, __, onCleanup) => {
+  let stale = false;
+  onCleanup(() => { stale = true; });
+  if (!store.activeNodeId) {
+    branchLayerStack.value = null;
+    selectedMaskLayerNodeId.value = null;
+    return;
+  }
+  try {
+    const stack = await currentStack();
+    if (stale) return;
+    branchLayerStack.value = stack;
+    syncSelectedMaskLayer();
+    const stop = previews.render(stack, activeLineageNodes.value);
+    onCleanup(() => { stale = true; stop?.(); });
+  } catch {
+    if (!stale) errorMsg.value = 'Unable to load layers.';
+  }
+}, { immediate: true });
 
-    if (isMaskEditorEnabled.value) return;
+// Keep the fit-to-window preview visible during a wheel gesture. Refine only after it settles.
+const detailSize = computed(() => canvasView.value.zoom > 3 ? 8192 : canvasView.value.zoom > 1.4 ? 4096 : 2048);
+watch([branchLayerStack, detailSize, isMaskEditorEnabled], ([stack, limit, editing], _, onCleanup) => {
+  previews.clearDetail();
+  if (!stack || editing || limit === 2048 || Math.max(stack.documentWidth, stack.documentHeight) <= 2048) return;
+  let stop: (() => void) | undefined;
+  const timer = setTimeout(() => { stop = previews.render(stack, activeLineageNodes.value, limit); }, 140);
+  onCleanup(() => { clearTimeout(timer); stop?.(); });
+});
 
-    if (!store.activeNodeId) {
-      branchLayerStack.value = null;
-      selectedMaskLayerNodeId.value = null;
-      isLayerStackLoading.value = false;
-      return;
-    }
-
-    isLayerStackLoading.value = true;
-
-    try {
-      const nextStack = await buildBranchLayerStack(store.nodes, store.activeNodeId, workspaceName.value);
-      if (!cancelled) {
-        branchLayerStack.value = nextStack;
-        syncSelectedMaskLayer();
-      }
-    } catch {
-      if (!cancelled) {
-        branchLayerStack.value = null;
-        selectedMaskLayerNodeId.value = null;
-      }
-    } finally {
-      if (!cancelled) {
-        isLayerStackLoading.value = false;
-      }
-    }
-  },
-  { immediate: true },
-);
-
-const _previewCache = new Map<string, { imageDataUrl: string; thumbDataUrl: string }>();
-let _previewTimer: ReturnType<typeof setTimeout> | null = null;
-
-watch(
-  () => [
-    branchLayerStack.value?.activeNodeId ?? null,
-    branchLayerStack.value?.documentWidth ?? 0,
-    branchLayerStack.value?.documentHeight ?? 0,
-    branchLayerStack.value?.layers.map(layer => `${layer.nodeId}:${layer.layerMask?.updatedAt ?? 0}`).join('|') ?? '',
-  ],
-  (_state, _previousState, onCleanup) => {
-    let cancelled = false;
-    onCleanup(() => {
-      cancelled = true;
-      if (_previewTimer !== null) { clearTimeout(_previewTimer); _previewTimer = null; }
-    });
-
-    const stack = branchLayerStack.value;
-    if (!stack) {
-      lineagePreviewImages.value = {};
-      lineagePreviewThumbnails.value = {};
-      _previewCache.clear();
-      return;
-    }
-
-    if (_previewTimer !== null) clearTimeout(_previewTimer);
-    _previewTimer = setTimeout(async () => {
-      _previewTimer = null;
-      if (cancelled) return;
-
-      try {
-        const layerKeys = stack.layers.map(
-          layer => `${layer.nodeId}:${layer.layerMask?.updatedAt ?? 0}`,
-        );
-
-        const compositePromises: Array<Promise<[string, string, string]>> = stack.layers.map(
-          async (layer, index) => {
-            const cacheKey = layerKeys.slice(0, index + 1).join('|');
-            const cached = _previewCache.get(cacheKey);
-            if (cached) return [layer.nodeId, cached.imageDataUrl, cacheKey] as [string, string, string];
-
-            if (index === stack.layers.length - 1) {
-              return [layer.nodeId, stack.finalCompositeDataUrl, cacheKey] as [string, string, string];
-            }
-            const canvas = await renderLayerComposite(
-              stack.layers.slice(0, index + 1),
-              stack.documentWidth,
-              stack.documentHeight,
-            );
-            return [layer.nodeId, await canvasToDataUrl(canvas), cacheKey] as [string, string, string];
-          },
-        );
-
-        const results = await Promise.all(compositePromises);
-        if (cancelled) return;
-
-        const thumbPromises = results.map(
-          async ([nodeId, dataUrl, cacheKey]) => {
-            const cached = _previewCache.get(cacheKey);
-            if (cached) return [nodeId, cached.thumbDataUrl, dataUrl, cacheKey] as [string, string, string, string];
-            const thumb = await createThumbnailDataUrl(dataUrl);
-            return [nodeId, thumb, dataUrl, cacheKey] as [string, string, string, string];
-          },
-        );
-
-        const thumbResults = await Promise.all(thumbPromises);
-        if (cancelled) return;
-
-        const validKeys = new Set<string>();
-        const imageEntries: Array<[string, string]> = [];
-        const thumbnailEntries: Array<[string, string]> = [];
-
-        for (const [nodeId, thumb, imageDataUrl, cacheKey] of thumbResults) {
-          imageEntries.push([nodeId, imageDataUrl]);
-          thumbnailEntries.push([nodeId, thumb]);
-          _previewCache.set(cacheKey, { imageDataUrl, thumbDataUrl: thumb });
-          validKeys.add(cacheKey);
-        }
-
-        for (const key of _previewCache.keys()) {
-          if (!validKeys.has(key)) _previewCache.delete(key);
-        }
-
-        lineagePreviewImages.value = Object.fromEntries(imageEntries);
-        lineagePreviewThumbnails.value = Object.fromEntries(thumbnailEntries);
-      } catch {
-        if (!cancelled) {
-          lineagePreviewImages.value = {};
-          lineagePreviewThumbnails.value = {};
-        }
-      }
-    }, 150);
-  },
-  { immediate: true },
-);
+watch(previewedNodeId, async (id, _, onCleanup) => {
+  if (!id) return;
+  let stale = false;
+  let stop: (() => void) | undefined;
+  onCleanup(() => { stale = true; stop?.(); });
+  const stack = await buildBranchLayerStack(store.nodes, id, workspaceName.value, true);
+  if (!stale && id === previewedNodeId.value) stop = previews.render(stack, previewPathNodes.value);
+});
 
 let _densityTimer: ReturnType<typeof setTimeout> | null = null;
 watch(
   () => [
+    isDensityOverlayEnabled.value || !isDensityPanelCollapsed.value,
     store.activeNodeId,
     activeLineageNodes.value.map(n => n.id).join(':'),
   ],
@@ -786,7 +714,7 @@ watch(
       if (_densityTimer !== null) { clearTimeout(_densityTimer); _densityTimer = null; }
     });
 
-    if (!store.activeNodeId) {
+    if (!store.activeNodeId || (!isDensityOverlayEnabled.value && isDensityPanelCollapsed.value)) {
       densityOverlaySrc.value = null;
       densitySummary.value = null;
       return;
@@ -806,7 +734,6 @@ watch(
 );
 
 function resetTransientSelectionState() {
-  activeCropData.value = null;
   selectionNaturalW.value = 0;
   selectionNaturalH.value = 0;
 }
@@ -835,11 +762,10 @@ function handleCrop(data: CropData, action: CropConfirmAction = 'replace-primary
     return;
   }
 
-  store.setPrimaryReferenceImage(cropReference);
-  activeCropData.value = data;
+  store.setPrimaryReferenceImage({ ...cropReference, crop: buildModificationBox(data) });
 }
 
-async function compositeImage(baseImg64: string, overlayImg64: string, crop: CropData): Promise<string> {
+async function compositeImage(baseImg64: string, overlayImg64: string, crop: ModificationBox): Promise<string> {
   const canvas = document.createElement('canvas');
   canvas.width = crop.originalWidth;
   canvas.height = crop.originalHeight;
@@ -860,8 +786,10 @@ function sleep(ms: number) {
   return new Promise<void>(resolve => setTimeout(resolve, ms));
 }
 
+const preparationLabel = ref('');
 const generateButtonLabel = computed(() => {
   if (!isGenerating.value) return 'Generate Art';
+  if (preparationLabel.value) return preparationLabel.value;
   const progress = generationProgress.value;
   if (progress && progress.total > 1) {
     return `Generating\u2026 ${progress.done}/${progress.total}`;
@@ -870,7 +798,39 @@ const generateButtonLabel = computed(() => {
 });
 
 async function onGenerate() {
-  if (!prompt.value) return;
+  if (!prompt.value || isGenerating.value) return;
+  isGenerating.value = true;
+  try {
+    await generateVariations();
+  } catch (error) {
+    errorMsg.value = error instanceof Error ? error.message : 'Unable to prepare image.';
+  } finally {
+    isGenerating.value = false;
+    preparationLabel.value = '';
+  }
+}
+
+const reductionDialog = ref<HTMLDialogElement | null>(null);
+const pendingReductions = ref<{ label: string; from: ImageDimensions; to: ImageDimensions }[]>([]);
+const reductionResolution = ref<Resolution>('4K');
+
+async function confirmReductions(plans: ReferencePlan[], target: Resolution): Promise<boolean> {
+  pendingReductions.value = plans
+    .map(({ from, to }, index) => ({ label: `Reference ${index + 1}`, from, to }))
+    .filter(({ from, to }) => to.width < from.width || to.height < from.height);
+  const dialog = reductionDialog.value;
+  if (!pendingReductions.value.length || !dialog) return true;
+  reductionResolution.value = target;
+  await nextTick();
+  dialog.returnValue = '';
+  dialog.showModal();
+  return new Promise(resolve => {
+    // Escape closes the dialog without a return value, which counts as a cancel.
+    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), { once: true });
+  });
+}
+
+async function generateVariations() {
 
   if (canvasRef.value?.hasActiveSelection) {
     await canvasRef.value.finalizeCrop();
@@ -878,7 +838,9 @@ async function onGenerate() {
   }
 
   const activeNode = activeImageNode.value;
-  const generationBaseImage = displayedCanvasImageSrc.value || activeNode?.blobBase64 || null;
+  const generationBaseImage = activeNode && (activeCropData.value || !store.referenceImages.length)
+    ? await fullSizeSource(await currentStack()) : null;
+  if (activeNode !== activeImageNode.value) return;
   const generationReferences: ReferenceImageAsset[] = store.referenceImages.length === 0 && activeNode && generationBaseImage
     ? [createReferenceAsset(generationBaseImage, 'implicit-node', {
         sourceUri: activeNode.sourceUri ?? null,
@@ -902,11 +864,8 @@ async function onGenerate() {
       const longestSide = Math.max(activeCropData.value.w, activeCropData.value.h);
       effectiveResolution = autoResolutionFromPx(longestSide, model.value);
     } else {
-      const img = canvasRef.value?.imageRef ?? null;
-      if (img) {
-        const longestSide = Math.max((img as HTMLImageElement).naturalWidth, (img as HTMLImageElement).naturalHeight);
-        effectiveResolution = autoResolutionFromPx(longestSide, model.value);
-      }
+      const size = branchLayerStack.value;
+      if (size) effectiveResolution = autoResolutionFromPx(Math.max(size.documentWidth, size.documentHeight), model.value);
     }
   }
 
@@ -916,9 +875,10 @@ async function onGenerate() {
     model: model.value,
     aspectRatio: safeAspectRatio,
     resolution: effectiveResolution,
+    background: backgroundGeneration.value && canGenerateInBackground.value && isHighResolution(effectiveResolution),
     referenceImages: generationReferences.map(reference => reference.dataUrl),
     useSearchGrounding: useSearchGrounding.value,
-    thinkingLevel: model.value === 'gemini-3.1-flash-image-preview' ? thinkingLevel.value : undefined,
+    thinkingLevel: thinkingLevels.value.length ? thinkingLevel.value : undefined,
   };
 
   const generationWorkspaceId = store.activeWorkspaceId;
@@ -928,8 +888,23 @@ async function onGenerate() {
   const generationPrompt = prompt.value;
 
   const total = Math.max(1, variationCount.value);
-  isGenerating.value = true;
   errorMsg.value = '';
+
+  // Warn first, compress after approval, then reuse the copies for all variations.
+  preparationLabel.value = 'Checking references...';
+  const maxSide = ALL_RESOLUTION_STEPS.find(step => step.value === effectiveResolution)!.px;
+  const plans = await planReferences(generationParams.referenceImages ?? [], maxSide ** 2);
+  if (!await confirmReductions(plans, effectiveResolution)) return;
+  const heavy = plans.filter(plan => plan.compress);
+  const copies = new Map<ReferencePlan, string>();
+  for (const plan of heavy) {
+    preparationLabel.value = heavy.length > 1
+      ? `Compressing images ${copies.size + 1}/${heavy.length}...`
+      : 'Compressing image...';
+    copies.set(plan, await compressReference(plan));
+  }
+  generationParams.referenceImages = plans.map(plan => copies.get(plan) ?? plan.source);
+  preparationLabel.value = '';
   generationProgress.value = { done: 0, total };
 
   // Runs one variation end-to-end and returns the created node id.
@@ -959,7 +934,7 @@ async function onGenerate() {
       parentId: generationParentId,
       blobBase64: finalBase64,
       prompt: generationPrompt,
-      model: model.value,
+      model: generationParams.model,
       createdAt: Date.now(),
       sourceUri: null,
       modificationBox: buildModificationBox(generationCropData),
@@ -972,9 +947,14 @@ async function onGenerate() {
   };
 
   try {
-    const settled = await Promise.allSettled(
-      Array.from({ length: total }, (_, index) => runOneVariation(index))
-    );
+    const settled: PromiseSettledResult<string | null>[] = [];
+    // Queue large uploads and inference requests. Never retry a billable request.
+    const batchSize = isHighResolution(effectiveResolution) ? 1 : total;
+    for (let start = 0; start < total; start += batchSize) {
+      const batch = Array.from({ length: batchSize }, (_, index) => runOneVariation(index));
+      settled.push(...await Promise.allSettled(batch));
+      generationProgress.value = { done: settled.length, total };
+    }
 
     const successNodeIds = settled
       .filter((outcome): outcome is PromiseFulfilledResult<string | null> => outcome.status === 'fulfilled')
@@ -986,16 +966,15 @@ async function onGenerate() {
     );
 
     // Jump to the first variation so the sibling fan-out is visible in history.
-    if (successNodeIds.length > 0) {
+    if (successNodeIds.length > 0 && store.activeWorkspaceId === generationWorkspaceId) {
       store.setActiveNode(successNodeIds[0]);
     }
 
     // Only consume prompt/references/crop when every variation landed.
     if (successNodeIds.length === total) {
       prompt.value = '';
-      store.clearReferenceImages();
       if (store.activeWorkspaceId === generationWorkspaceId) {
-        activeCropData.value = null;
+        store.clearReferenceImages();
       }
     }
 
@@ -1011,7 +990,6 @@ async function onGenerate() {
     console.error(e);
     errorMsg.value = e.message || 'Generation failed';
   } finally {
-    isGenerating.value = false;
     generationProgress.value = null;
   }
 }
@@ -1020,16 +998,27 @@ function triggerUpload() {
   fileInput.value?.click();
 }
 
-function onFileSelected(e: Event) {
+async function onFileSelected(e: Event) {
   const file = (e.target as HTMLInputElement).files?.[0];
   if (!file) return;
 
-  const reader = new FileReader();
   const sourceUri = getFileSourceUri(file);
-  reader.onload = async (loadEvent) => {
-    const base64 = loadEvent.target?.result as string;
-    const imageSize = await getImageDimensionsFromDataUrl(base64);
-    const thumbnail = await createThumbnailDataUrl(base64);
+  let url: string | undefined;
+  try {
+    // Snapshot the file so renaming or overwriting it cannot affect this workspace.
+    const original = new Blob([await file.arrayBuffer()], { type: file.type });
+    url = URL.createObjectURL(original);
+    const img = new Image();
+    img.src = url;
+    const reader = new FileReader();
+    const dataUrl = new Promise<string>((resolve, reject) => {
+      reader.onload = () => resolve(reader.result as string);
+      reader.onerror = reject;
+      reader.readAsDataURL(original);
+    });
+    const [base64] = await Promise.all([dataUrl, img.decode()]);
+    const imageSize = { width: img.naturalWidth, height: img.naturalHeight };
+    const thumbnail = await createThumbnailDataUrl(base64, img);
 
     store.addNode({
       parentId: store.activeNodeId,
@@ -1044,9 +1033,12 @@ function onFileSelected(e: Event) {
       generatedImageSize: imageSize,
       finalImageSize: imageSize,
       finalResultThumbnailBase64: thumbnail,
-    });
-  };
-  reader.readAsDataURL(file);
+    }, undefined, original);
+  } catch {
+    errorMsg.value = 'Unable to load this image.';
+  } finally {
+    if (url) URL.revokeObjectURL(url);
+  }
 }
 
 function triggerRefUpload() {
@@ -1088,6 +1080,7 @@ function canUseParentShortcut(target: EventTarget | null) {
 }
 
 function handleGlobalKeyDown(e: KeyboardEvent) {
+  if (reductionDialog.value?.open) return;
   const key = e.key.toLowerCase();
   const isSpace = e.code === 'Space' || e.key === ' ';
   const isArrowUp = e.key === 'ArrowUp';
@@ -1332,6 +1325,7 @@ watch(() => store.activeNodeId, () => {
         <button
           class="hover:text-primary transition-colors flex items-center gap-1 text-xs"
           :class="{ 'text-primary': useSearchGrounding }"
+          v-if="supportsSearch(model)"
           @click="useSearchGrounding = !useSearchGrounding"
           title="Enable Google Search Grounding to let the AI fetch realtime data for prompt accuracy.">
           <Search :size="12" /> Search Grounding
@@ -1343,16 +1337,6 @@ watch(() => store.activeNodeId, () => {
     <div class="flex-1 flex overflow-hidden p-8 items-center justify-center">
       <template v-if="activeImageNode">
         <div class="relative w-full h-full">
-          <Transition name="fade">
-            <div
-              v-if="isLayerStackLoading"
-              class="absolute inset-0 z-40 flex items-center justify-center bg-background/70 backdrop-blur-sm rounded-xl pointer-events-none">
-              <div class="flex flex-col items-center gap-3">
-                <Loader2 :size="36" class="animate-spin text-primary" />
-                <p class="text-xs text-textMuted">Loading layers...</p>
-              </div>
-            </div>
-          </Transition>
           <div
             v-if="isShowingLineageTimeline"
             class="absolute bottom-6 left-1/2 -translate-x-1/2 z-30 w-[min(880px,calc(100%-5rem))] rounded-2xl border border-border bg-surface/85 backdrop-blur-md shadow-xl p-3">
@@ -1393,7 +1377,9 @@ watch(() => store.activeNodeId, () => {
           <CanvasSelection
             :key="activeImageNode.id"
             ref="canvasRef"
-            :imageSrc="displayedCanvasImageSrc"
+            :imageSrc="canvasSrc"
+            :original-source="cropSource"
+            :detail="previews.detail.value"
             :preview-src="isShowingParentPreview && previewLineageNode && previewLineageNode.id !== activeImageNode?.id ? previewLineageImageSrc : null"
             :overlay-src="!isShowingParentPreview && !isMaskEditorEnabled && isDensityOverlayEnabled ? densityOverlaySrc : null"
             :overlay-opacity="densityOverlayOpacity"
@@ -1494,7 +1480,7 @@ watch(() => store.activeNodeId, () => {
       <template v-else>
         <div class="flex flex-col items-center gap-4">
           <Loader2 :size="48" class="animate-spin text-primary opacity-80" />
-          <p class="text-sm text-primary animate-pulse font-medium">Nano Banana generating...</p>
+          <p class="text-sm text-primary animate-pulse font-medium">{{ preparationLabel || 'Nano Banana generating...' }}</p>
         </div>
       </template>
     </div>
@@ -1547,13 +1533,19 @@ watch(() => store.activeNodeId, () => {
 
     <div class="p-4 flex flex-col gap-4 flex-1 overflow-y-auto">
       <div v-show="activeSidebarTab === 'prompt'" class="flex flex-col gap-2">
-        <label class="text-xs text-textMuted font-medium uppercase tracking-wider">Models</label>
-        <select
-          v-model="model"
-          class="bg-background border border-border rounded p-2 text-sm focus:outline-none focus:border-primary">
-          <option value="gemini-3-pro-image-preview">Nano Banana Pro (3.0 Pro)</option>
-          <option value="gemini-3.1-flash-image-preview">Nano Banana 2 (3.1 Flash)</option>
+        <div class="flex items-center justify-between">
+          <label for="image-model" class="text-xs text-textMuted font-medium uppercase tracking-wider">Models</label>
+          <button title="Refresh Google image models" aria-label="Refresh Google image models"
+            :disabled="loadingModels || !store.apiKey.trim()" @click="refreshModels++"
+            class="text-textMuted hover:text-primary disabled:opacity-50">
+            <RotateCcw :size="14" :class="{ 'animate-spin': loadingModels }" />
+          </button>
+        </div>
+        <select id="image-model" v-model="model" :title="model"
+          class="w-full bg-background border border-border rounded p-2 text-sm focus:outline-none focus:border-primary">
+          <option v-for="entry in models" :key="entry.id" :value="entry.id">{{ entry.label }}</option>
         </select>
+        <p v-if="modelWarning" class="text-xs text-primary">{{ modelWarning }}</p>
       </div>
 
       <div v-show="activeSidebarTab === 'prompt'" class="flex flex-col gap-2">
@@ -1586,19 +1578,24 @@ watch(() => store.activeNodeId, () => {
             class="bg-background border border-border rounded py-1 text-xs transition-colors"
             :class="{ 'border-primary text-primary': displayedResolution === step.value && !isAutoResolution, 'text-primary/40': displayedResolution === step.value && isAutoResolution }">{{ step.label }}</button>
         </div>
+        <label class="flex items-start gap-2 rounded-lg border p-2 text-xs text-textMuted"
+          :class="canGenerateInBackground ? 'cursor-pointer border-primary/40 bg-primary/5' : 'border-border'">
+          <input id="background-generation" v-model="backgroundGeneration" type="checkbox"
+            :disabled="!canGenerateInBackground || isGenerating" class="mt-0.5 size-4 shrink-0 accent-primary" />
+          <span>
+            <strong class="block text-textMain">Background generation</strong>
+            <span v-if="canGenerateInBackground">Keep this app open. Google stores prompts, references and results for up to 55 days.</span>
+            <span v-else>Select Nano Banana 3 and 4K or 8K to enable.</span>
+          </span>
+        </label>
       </div>
 
-      <div v-show="activeSidebarTab === 'prompt' && model === 'gemini-3.1-flash-image-preview'" class="flex flex-col gap-2">
+      <div v-show="activeSidebarTab === 'prompt' && thinkingLevels.length" class="flex flex-col gap-2">
         <label class="text-xs text-textMuted font-medium uppercase tracking-wider">Thinking Level</label>
-        <div class="grid grid-cols-2 gap-1">
-          <button
-            @click="thinkingLevel = 'Minimal'"
-            class="bg-background border border-border rounded py-1 text-xs transition-colors"
-            :class="{ 'border-primary text-[#000] bg-primary font-bold': thinkingLevel === 'Minimal' }">Minimal</button>
-          <button
-            @click="thinkingLevel = 'High'"
-            class="bg-background border border-border rounded py-1 text-xs transition-colors"
-            :class="{ 'border-primary text-[#000] bg-primary font-bold': thinkingLevel === 'High' }">High</button>
+        <div class="flex gap-1">
+          <button v-for="level in thinkingLevels" :key="level" @click="thinkingLevel = level"
+            class="flex-1 bg-background border border-border rounded py-1 text-xs transition-colors"
+            :class="{ 'border-primary text-[#000] bg-primary font-bold': thinkingLevel === level }">{{ level }}</button>
         </div>
       </div>
 
@@ -1647,7 +1644,7 @@ watch(() => store.activeNodeId, () => {
                   : 'border-yellow-300/30 bg-background/60'">
               <div v-if="displayedPrimaryReference" class="h-24 flex items-center justify-center">
                 <img
-                  :src="displayedPrimaryReference.dataUrl"
+                  :src="isPrimaryReferenceImplicit && activeImageNode ? getNodePreviewImage(activeImageNode) : displayedPrimaryReference.dataUrl"
                   :title="displayedPrimaryReference.sourceUri || displayedPrimaryReference.kind"
                   class="w-full h-full object-contain opacity-90" />
               </div>
@@ -1903,6 +1900,34 @@ watch(() => store.activeNodeId, () => {
       </button>
     </div>
   </aside>
+
+  <dialog ref="reductionDialog" aria-labelledby="reduction-title"
+    class="m-auto w-full max-w-md rounded-2xl border border-primary/30 bg-surface text-text-main shadow-[0_20px_80px_rgba(0,0,0,0.8)] backdrop:bg-black/80 app-region-no-drag">
+    <form method="dialog" class="flex flex-col gap-5 p-7">
+      <h2 id="reduction-title" class="flex items-center gap-3 text-lg font-bold">
+        <TriangleAlert :size="22" class="shrink-0 text-primary" />
+        {{ pendingReductions.length > 1 ? 'These references will be reduced' : 'This reference will be reduced' }}
+      </h2>
+      <ul class="flex max-h-60 flex-col gap-2 overflow-y-auto">
+        <li v-for="{ label, from, to } in pendingReductions" :key="label"
+          class="rounded-lg border border-border bg-background px-3 py-2.5 text-sm">
+          <span class="block text-xs text-text-muted">{{ label }}</span>
+          {{ from.width }} × {{ from.height }} px →
+          <strong class="text-primary">{{ to.width }} × {{ to.height }} px</strong>
+        </li>
+      </ul>
+      <p class="text-sm leading-relaxed text-text-muted">
+        Google will receive a smaller copy, limited to the {{ reductionResolution }} generation size and to 20 MB per request.
+        Your original stays untouched in this project.
+      </p>
+      <div class="flex justify-end gap-3">
+        <button value="cancel"
+          class="px-5 py-2.5 rounded-xl border border-border text-sm font-medium hover:bg-surface-hover transition-colors">Cancel</button>
+        <button value="confirm"
+          class="px-5 py-2.5 rounded-xl bg-primary text-[#000] text-sm font-bold hover:bg-primary-hover transition-colors">Reduce and generate</button>
+      </div>
+    </form>
+  </dialog>
 </template>
 
 <style>

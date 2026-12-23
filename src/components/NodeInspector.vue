@@ -4,7 +4,7 @@ import { Check, Copy, Download, Image as ImageIcon, Layers, Link2, Sparkles } fr
 import { useAppStore } from '../stores/appStore';
 import type { ImageDimensions } from '../stores/appStore';
 import {
-  buildBranchLayerStack,
+  type BranchLayerStack,
   buildBranchPsdExport,
   buildLayerExportBundle,
   buildNodeLineage,
@@ -33,20 +33,7 @@ const promptCopyState = ref<'idle' | 'copied' | 'error'>('idle');
 let promptCopyResetTimer: ReturnType<typeof setTimeout> | null = null;
 
 const workspaceName = computed(() => store.activeWorkspace?.name || 'workspace');
-const stackSummary = ref<Awaited<ReturnType<typeof buildBranchLayerStack>> | null>(null);
-
-watchEffect(async () => {
-  if (!store.activeNodeId) {
-    stackSummary.value = null;
-    return;
-  }
-
-  try {
-    stackSummary.value = await buildBranchLayerStack(store.nodes, store.activeNodeId, workspaceName.value);
-  } catch {
-    stackSummary.value = null;
-  }
-});
+defineProps<{ preview?: string; stackSummary?: BranchLayerStack | null }>();
 
 watchEffect(async () => {
   const node = activeImageNode.value;
@@ -222,7 +209,7 @@ async function exportPsd() {
           <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div class="rounded-xl border border-border bg-background/60 overflow-hidden">
               <div class="aspect-[4/3] bg-black flex items-center justify-center">
-                <img :src="stackSummary?.finalCompositeDataUrl || activeImageNode.finalResultBase64 || activeImageNode.blobBase64" class="w-full h-full object-contain" />
+                <img :src="preview || activeImageNode.finalResultBase64 || activeImageNode.blobBase64" class="w-full h-full object-contain" />
               </div>
               <div class="p-3">
                 <p class="text-xs uppercase tracking-[0.2em] text-textMuted">Final Output</p>
