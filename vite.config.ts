@@ -6,6 +6,8 @@ import tailwindcss from '@tailwindcss/vite'
 
 // https://vitejs.dev/config/
 export default defineConfig({
+  // Packaging writes locked temporary files there, which crashes the dev server.
+  server: { watch: { ignored: ['**/release/**'] } },
   plugins: [
     vue(),
     tailwindcss(),
