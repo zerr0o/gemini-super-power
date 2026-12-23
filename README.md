@@ -1,244 +1,131 @@
+![Gemini Super Power: a zone drawn on a portrait, where only the glasses are generated](readme-images/banner.jpg)
+
 # Gemini Super Power
 
-Gemini Super Power is a desktop creative workspace for iterative Gemini image generation. It combines generation history, branch navigation, reference management, layer masks, pixel-density inspection, PSD/layer export, and Electron packaging in a single app.
+**A fast desktop photo retouching studio for Google's Nano Banana models.** Draw a zone, describe the change, and only that zone is generated. The rest of your photo keeps its original pixels, up to 8K.
+
+[![Download for Windows](https://img.shields.io/badge/Download_for_Windows-facc15?style=for-the-badge)](https://github.com/zerr0o/gemini-super-power/releases/latest)
+
+[![Latest release](https://img.shields.io/github/v/release/zerr0o/gemini-super-power?label=release&color=facc15)](https://github.com/zerr0o/gemini-super-power/releases/latest)
+![Windows 10 and 11](https://img.shields.io/badge/Windows-10_%7C_11-333333)
+![Works with Nano Banana 3](https://img.shields.io/badge/Google-Nano_Banana_3-333333)
+[![License: CC BY-NC 4.0](https://img.shields.io/badge/license-CC_BY--NC_4.0-333333)](LICENSE)
 
 https://github.com/user-attachments/assets/c03f60c4-fd63-442b-acd6-5c0499243b7d
 
-## Highlights
+## Retouch a zone, keep the photo
 
-- Gemini image generation, with the model list loaded from the Google API and output up to 8K
-- Branch-based node history with parent/child navigation
-- Before/after lineage preview with `A`, `Up`, `Down`, `Left`, `Right`, and `Space`. The branch is listed in the sidebar, so nothing covers the image
-- Layer-based export package and PSD export
-- Live layer mask painting on the generation canvas
-- Retry a generated image: go back to its parent with the same zone, references, prompt, and settings, then edit the prompt
-- Auto mask, on by default: fades the edges of a drawn zone into the image, as an editable layer mask
-- Dedicated Layer Mask Studio workspace
-- Pixel density heatmap overlay
-- Project picker with thumbnails to open, create, rename, and delete projects
-- Project files: export a whole project to one `.gsproject` file, and import it on another computer
-- Compare an image with the step before it or with the original, with a sliding edge
-- Upscale an image to 2K, 4K, or 8K, and generate images with a transparent background, with Nano Banana 3
-- Prompt history across all projects, with search and favorites
-- Workspace/session persistence in IndexedDB. Images stay on disk until they are needed
-- Electron desktop packaging and auto-update support through GitHub Releases
+![A zone drawn around the eyes of a portrait, with the fade of the automatic mask](readme-images/draw-a-zone.jpg)
 
-## Screenshots
+Sending a whole photo to an AI model means getting a whole new photo back: skin, fabric and background all shift a little. Here, the model only returns the zone you drew, and the app blends it into the original.
 
-### Generation View
+- **Auto mask** fades the edges of the zone into the photo. The dashed line shows the part that is replaced completely.
+- **The mask stays editable.** Paint with a brush to hide or reveal any part, with undo and redo.
+- **Retry** brings back the zone, the references, the prompt and the settings of any image, so you only change the words.
 
-![Generation view](readme-images/GeminiSuperPower1.jpg)
+## Pixel density under control
 
-### History Graph
+Image models return a fixed number of pixels. Spread them over a large photo and it turns soft. Concentrate them on a zone and the retouch is as sharp as the photo around it.
 
-![History graph](readme-images/GeminiSuperPower2.png)
+Here is what that means for a 45-megapixel photo (8256 × 5504):
 
-### Node Inspector
+| You generate | Google returns | Pixel density | Output tokens |
+|---|---:|---:|---:|
+| The whole photo in 4K | 4992 × 3328 | 0.60×, softer everywhere | 3,780 |
+| The whole photo in 8K | 9984 × 6656 | 1.21×, but every pixel is replaced | 11,340 |
+| **A 1900 px zone in 2K** | 2048 × 2048 | **1.08×, only where you retouched** | **1,680** |
 
-![Node inspector](readme-images/GeminiSuperPower3.png)
+Sizes and tokens are [Google's figures for Nano Banana 3](https://aistudio.google.com/docs/image-generation).
 
-### Layer Mask Studio
+![Pixel density heatmap: red where a retouch has too few pixels, green where it has more than the photo](readme-images/pixel-density.jpg)
 
-![Layer mask studio](readme-images/GeminiSuperPower4.png)
+The **Pixel Density** heatmap shows it on your image. In this example, the sweater was generated too small and appears in red, while the glasses have pixels to spare and appear in green. **Auto** resolution avoids the red: it asks for the smallest size that covers your zone.
 
-## Stack
+## Fast on 45-megapixel photos
 
-- Vue 3
-- TypeScript
-- Pinia
-- Tailwind CSS
-- Vite
-- Electron
-- electron-builder
-- electron-updater
+Measured in version 1.0.1 on a 45-megapixel photo with 12 versions:
 
-## Requirements
+| Action | Result |
+|---|---:|
+| Open the project | 10 ms to the first image, 2.1 s to full sharpness |
+| Move from one version to another | 33 ms |
+| Zoom from 100% to 400% | 60 fps |
+| Drag the before/after comparison | 60 fps |
+| Paint a mask | 60 fps |
+| Export the full-size PNG | 3.8 s |
+| Export a PSD with 12 layers (562 MB) | 4.3 s |
 
-- Node.js 20+ recommended
-- npm
-- A Google AI Studio API key for generation
+<sub>Median of three runs on a Core i9-13900KF, 64 GB of memory, a GeForce RTX 5080 and a 60 Hz screen. No frame took longer than 18 ms. Generation time depends on Google.</sub>
 
-## Quick Start
+Images stay on disk until they are needed, previews are drawn in the background, and a retouch is stored as its zone instead of a full copy of the photo.
 
-1. Install dependencies:
+## Upscaling and transparency with Nano Banana 3
+
+![A beanie cut out on a transparency grid, with the menu to upscale it to 2K, 4K or 8K](readme-images/upscale-transparency.jpg)
+
+- **Upscale to 2K, 4K or 8K** from the title bar. Nano Banana 3 keeps the composition and adds detail. Everything you retouch afterwards uses the new size, so you can explore in 2K and enlarge only the image you keep.
+- **Generate on a transparent background** for logos, products and cut-outs.
+- **Transparency is kept from end to end:** in previews, retouched zones, masks, PNG and PSD files.
+
+## Every version, one key away
+
+| Hold `A` to walk through your versions | Slide between before and after |
+|---|---|
+| ![The branch of versions listed next to the image, with the prompt of each step](readme-images/versions.jpg) | ![The original portrait on the left and the retouched one on the right](readme-images/compare.jpg) |
+
+Each generation becomes a new version, with its prompt beside it, and the earlier ones stay. Go back to any step, try something else from there, and compare it with the step before or with the original.
+
+## Also in the app
+
+- **Layered PSD export** with one Photoshop layer and mask per retouch, plus PNG and a folder of separate layers
+- **Up to 14 reference images**. Heavy ones are reduced for the upload only
+- **Up to 4 variations** per generation
+- **Prompt history** across all your projects, with search and favorites
+- **Project files** to back up a project or move it to another computer
+- **Every Nano Banana model** available to your key: 3, 2.1, 2, 2 Lite and Pro. The list comes from Google, so new models appear on their own
+- **Search Grounding** to let the model look up real information
+- **Automatic updates**
+
+## Get started
+
+1. [Download the installer](https://github.com/zerr0o/gemini-super-power/releases/latest) for Windows 10 or 11 (64-bit).
+2. Create an API key in [Google AI Studio](https://aistudio.google.com/app/api-keys), and paste it in the app under **Settings**.
+3. Open an image, draw a zone, describe the change, and click **Generate Art**.
+
+The installer is not signed yet, so Windows may show a SmartScreen warning. Choose **More info**, then **Run anyway**.
+
+### Shortcuts
+
+| Keys | Action |
+|---|---|
+| Hold `A` | Show the versions |
+| `↑` `↓` / `←` `→` while holding `A` | Change step / variation |
+| `Space` while holding `A` | Open the version shown |
+| `P` / `L` | Prompt Engine / Layer Mask |
+| `X` | Switch the brush between Hide and Reveal |
+| `Z` | Show the mask or the image |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo a brush stroke |
+| Mouse wheel / `Ctrl`+drag | Zoom / pan |
+
+### Privacy and cost
+
+Projects and your API key are stored on your computer. Images are sent straight to Google, and only when you generate or upscale. The key is never included in a project file.
+
+The app is free for non-commercial use. Google bills the images you generate to your own key.
+
+## Development
 
 ```bash
 npm install
-```
-
-2. Start the desktop app in development:
-
-```bash
 npm run dev
 ```
 
-3. Open the app and paste your Gemini API key in `Application Settings`.
+Built with Electron, Vue 3, TypeScript, Pinia, Tailwind CSS and Vite. Tests, builds, releases and project data are covered in the [development guide](docs/DEVELOPMENT.md).
 
-## Environment
-
-The app currently uses your Gemini API key from the UI or from `.env`.
-
-Example:
-
-```env
-VITE_GEMINI_API_KEY=AIzaSy...
-```
-
-## Main Workflows
-
-### Generate
-
-1. Load or create a root image.
-2. Draw a selection on the canvas.
-3. Ref 1 is filled automatically from the active image if no explicit primary reference is set yet.
-4. Enter a prompt and generate.
-5. A new node is created with its own metadata, references, result images, and layer information.
-
-### Navigate History
-
-- `A`: hold to preview lineage
-- `Up` / `Down`: move backward or forward through the branch while holding `A`. From the original image, `A` opens the next step last visited
-- `Space`: jump to the currently previewed lineage node while holding `A`
-
-### Edit Layer Masks
-
-In the generation sidebar:
-
-- `X`: switch brush mode between `Hide` and `Reveal`
-- `Z`: toggle `Mask View` / `Live View`
-- `Ctrl+Z`: undo last mask stroke
-- `Ctrl+Y`: redo it
-- `Ctrl+drag`: pan the canvas when zoomed in
-
-There is also a dedicated `Layer Mask Studio` tab for branch-wide mask editing.
-
-### Export
-
-From the active node you can export:
-
-- Quick PNG
-- Layer package folder
-- PSD with positioned layers
-
-From the project list, a whole project can be exported to a `.gsproject` file and imported back, with its images, masks, prompts, and history. The API key is never part of it.
-
-## Pixel Density Overlay
-
-The title bar has a Pixel Density button that shows a heatmap over the image.
-
-- It is off by default
-- Its menu has the opacity slider, the visible range, and the legend
-- Density is computed per layer from generated pixel dimensions versus the layer coverage area
-
-## Workspace Data
-
-Sessions are stored locally inside the Electron renderer profile through IndexedDB.
-
-- Workspace metadata: `boldbrush_workspaces`
-- Image blobs: `boldbrush-blobs` (separate IDB store, native Blob format)
-- Legacy migration key: `boldbrush_history`
-
-Images are automatically extracted from workspace JSON and stored as native Blobs in a dedicated IndexedDB store. This keeps workspace saves fast (~50 KB metadata instead of hundreds of MB of inline base64). Migration from older inline formats is automatic on first load.
-
-## Project Structure
-
-```text
-electron/                Main process + preload
-public/                  Icons and static assets
-src/
-  components/            Shared UI and editor components
-  services/              Gemini, export, rendering, blob store, and utility services
-  stores/                Pinia application state
-  views/                 Main app views
-  workers/               Web Workers (PSD export, previews, scaling)
-tests/                   Tests, run in the real app
-```
-
-## Test
-
-```bash
-npm test
-```
-
-The tests open the real app in a hidden window with an empty data folder and a simulated Google. They run before each publication.
-
-## Build
-
-Create a packaged desktop build without publishing:
-
-```bash
-npm run build
-```
-
-Create an unpacked app build:
-
-```bash
-npm run build:dir
-```
-
-## Publish
-
-Auto updates are configured for GitHub Releases on:
-
-- `zerr0o/gemini-super-power`
-
-To publish a release:
-
-1. Make sure the GitHub repository has been renamed to `gemini-super-power`.
-2. Create a GitHub token with release upload permissions.
-3. Copy [`.env.publish.example`](./.env.publish.example) to `.env.publish.local`.
-4. Paste your token into:
-
-```env
-GH_TOKEN=your_github_token
-```
-
-5. Run:
-
-```bash
-npm run publish
-```
-
-The publish script reads `.env.publish.local` first, then `.env.publish`, and only falls back to the current terminal environment if no project-specific publish file exists.
-
-## Auto Update Behavior
-
-- Packaged builds check for updates automatically on startup
-- Updates download in the background
-- Downloaded updates install on quit
-- Users can also trigger `Install & Restart` from `Application Settings`
-
-## Packaging Notes
-
-- Product name: `Gemini Super Power`
-- App ID: `com.geminisuperpower.app`
-- Windows target: `NSIS`
-- Output folder: `release/<version>/`
-
-## Troubleshooting
-
-### `spawn EPERM` during build
-
-Some build steps require running outside the desktop sandbox. If `vite build` or `electron-builder` fails with `spawn EPERM`, rerun with elevated permissions from the Codex desktop workflow.
-
-### Auto updates do not trigger
-
-Check the following:
-
-- The packaged app was built from a release configuration
-- The GitHub repository exists under the renamed slug
-- Release assets and update metadata were published successfully
-- The user is running an installed packaged build, not the dev server
-- The published version is newer than the installed one according to semver
-
-### History is missing after a crash
-
-Workspace data is only persistent after a successful IndexedDB save. If the app was reloaded while persistence was failing, the missing nodes may not be recoverable automatically.
+Found a bug or missing something? [Open an issue](https://github.com/zerr0o/gemini-super-power/issues). If the app saves you time, a star helps other people find it.
 
 ## License
 
-This project is licensed under [CC BY-NC 4.0](./LICENSE) (Creative Commons Attribution-NonCommercial 4.0 International).
+[CC BY-NC 4.0](LICENSE): you can use, share and adapt it for non-commercial purposes, with credit.
 
-## Current Version
-
-- `0.5.1`
+Gemini Super Power is an independent project. It is not affiliated with or endorsed by Google. Gemini and Nano Banana are Google products.
